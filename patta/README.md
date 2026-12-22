@@ -30,14 +30,14 @@ Kali Teeri and Mindi Kot online. One person starts a table, sends the link or th
 
 There is no server. GitHub Pages only hands out the files.
 
-Every device connects to two free public message relays (HiveMQ and EMQX) and sends everything to both, scrambled with the table code. One device at a time runs the table: it checks each move, applies it, and sends the whole table back out. The others resend a move until they see it confirmed. If the device running the table goes quiet, the next player's device takes over within about ten seconds, from the same state everyone already has.
+Every device connects to two free public message relays (HiveMQ and EMQX) and sends everything to both, scrambled with the table code. A third relay (shiftr.io) sits on the port every website uses. It stays silent until somebody at the table can't reach the other two, for example on office Wi-Fi. One device at a time runs the table: it checks each move, applies it, and sends the whole table back out. The others resend a move until they see it confirmed. If the device running the table goes quiet, the next player's device takes over within about ten seconds, from the same state everyone already has.
 
 Two things to know:
 
 - It's made for people who trust each other. Every phone holds the whole table, so someone who digs through the browser's developer tools could find other hands.
-- Some office, school and hotel Wi-Fi blocks the ports the relays use (8884 and 8084). Mobile data works.
+- A network that blocks all three relays blocks the game. Mobile data gets around that.
 
-The relays are the two addresses at the top of `src/net.js`. A private relay from either company can go there instead.
+The relays are the three addresses at the top of `src/net.js`. Private relays from any of these companies can go there instead.
 
 ## Changing it
 

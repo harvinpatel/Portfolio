@@ -1,26 +1,29 @@
 // Plays real tables in real browsers: one browser profile per player, all going
-// through two local relays. Needs Chrome: set CHROME if it isn't in the usual place.
+// through local relays. Needs Chrome: set CHROME if it isn't in the usual place.
 //   npm run test:table            everything
 //   npm run test:table -- join    one scenario
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-import { relay, site } from './local.mjs';
+import { relay, site, wall } from './local.mjs';
 
 const only = process.argv[2];
 const web = await site(8080);
 const relays = [await relay(9001), await relay(9002)];
+const spare = await relay(9003, 'public');
+const walls = [await wall(9101), await wall(9102)];
+const via = (two) => [...two.map((r) => ({ url: r.url })), { url: spare.url, login: 'public', spare: true }];
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const problems = [];
 
-async function person(name, speed = 6, ctx) {
+async function person(name, speed = 6, ctx, two = relays) {
   const context = ctx || (await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true }));
   const page = await context.newPage();
   page.on('pageerror', (e) => problems.push(`${name}: ${e.message}`));
   await page.addInitScript(([r, s]) => {
     window.PATTA_RELAYS = r;
     window.PATTA_SPEED = s;
-  }, [relays.map((r) => r.url), speed]);
+  }, [via(two), speed]);
   page.who = name;
   return page;
 }
@@ -170,6 +173,96 @@ const scenarios = {
     const d = await agree(all);
     assert.equal(d.s.hand.past.length, 13);
     console.log('   hand finished, all four phones agree');
+    await close(all);
+  },
+
+  // One cousin is on office Wi-Fi that swallows the usual relays.
+  async office() {
+    const seated = async (page, n) => { const d = await state(page); return !!d && d.s.seats.length === n; };
+    const quiet = async (what) => {
+      await sleep(21000);
+      const n = spare.carried();
+      await sleep(7000);
+      assert.equal(spare.carried(), n, `the spare is silent ${what}`);
+      console.log(`   the spare is silent ${what}`);
+    };
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const others = await Promise.all(['Meet', 'Raj'].map((n) => person(n)));
+    for (const p of others) { await ready(p, code); await join(p); }
+    await until('three seated', () => seated(host, 3));
+    await quiet('while nobody needs it');
+
+    const office = await person('Office', 6, null, walls);
+    await ready(office, code);
+    let t0 = Date.now();
+    await join(office);
+    await until('the blocked phone is seated everywhere', async () => (await Promise.all([host, ...others, office].map((p) => seated(p, 4)))).every(Boolean));
+    console.log(`   blocked phone seated on every screen in ${Date.now() - t0} ms`);
+    const all = [host, ...others, office];
+    await press(host, 'Deal the cards');
+    const tricks = (n) => async () => { const d = await state(others[0]); return d.s.hand && (d.s.hand.past.length >= n || d.s.hand.phase === 'done'); };
+    await playOn(all, tricks(3));
+    await office.reload();
+    await until('the blocked phone is back after a refresh', async () => { const d = await state(office); return d && d.s.phase === 'play' && (await office.evaluate(() => window.pattaRoom.linked)); });
+    await playOn(all, tricks(5));
+
+    await host.evaluate(() => { const r = window.pattaRoom; clearInterval(r.timer); clearTimeout(r.auto); r.goodbye = () => {}; r.relays.forEach((x) => { x.dead = true; x.shut(); clearTimeout(x.timer); }); });
+    const rest = [...others, office];
+    const ms = await until('someone else runs the table', async () => (await Promise.all(rest.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).some(Boolean));
+    console.log(`   host vanished: another phone took over in ${(ms / 1000).toFixed(1)} s`);
+    await playOn(rest, async () => { await press(others[1], 'Let a bot play for them'); return handDone(others[0])(); });
+    const d = await agree(rest);
+    assert.equal(d.s.hand.past.length, 13);
+    assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 250);
+    console.log('   hand finished with 250 points, all phones agree');
+    await close([office, host]);
+    await quiet('again after the blocked phone leaves');
+    await close(others);
+  },
+
+  // The blocked person opens the table and everybody else comes to them.
+  async officehost() {
+    const office = await person('Office', 6, null, walls);
+    const code = await start(office, 'mk');
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n)));
+    await Promise.all(others.map((p) => ready(p, code)));
+    const t0 = Date.now();
+    await Promise.all(others.map(join));
+    await until('four seated', async () => (await Promise.all([office, ...others].map(state))).every((d) => d && d.s.seats.length === 4));
+    console.log(`   three joined a table run from a blocked phone in ${Date.now() - t0} ms`);
+    const all = [office, ...others];
+    await press(office, 'Deal the cards');
+    await playOn(all, handDone(others[0]));
+    const d = await agree(all);
+    assert.equal(d.s.hand.past.length, 13);
+    assert.equal(d.host, d.owner, 'the blocked phone ran the table throughout');
+    console.log('   hand finished, all four phones agree');
+    await close(all);
+  },
+
+  // Both usual relays fail at once: everyone moves to the spare without stopping.
+  async nomain() {
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n)));
+    for (const p of others) { await ready(p, code); await join(p); }
+    await until('four seated', async () => ((await state(host)) || { s: { seats: [] } }).s.seats.length === 4);
+    await press(host, 'Deal the cards');
+    const all = [host, ...others];
+    const tricks = (n) => async () => { const d = await state(others[0]); return d.s.hand && (d.s.hand.past.length >= n || d.s.hand.phase === 'done'); };
+    await playOn(all, tricks(3));
+    await Promise.all(relays.map((r) => r.down()));
+    const t0 = Date.now();
+    await playOn(all, tricks(5));
+    console.log(`   both usual relays failed: two more tricks played within ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    await playOn(all, tricks(8));
+    await Promise.all(relays.map((r) => r.up()));
+    await playOn(all, handDone(host));
+    const d = await agree(all);
+    assert.equal(d.s.hand.past.length, 13);
+    assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 250);
+    console.log(`   relays back, hand finished, all four phones agree, the table changed hands ${d.e - 1} times`);
     await close(all);
   },
 

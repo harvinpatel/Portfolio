@@ -1,7 +1,8 @@
 // Live sync for a table. There is no server of our own.
 //
 // - Every device connects to two free public message relays at once and sends
-//   everything to both, so one relay going down changes nothing.
+//   everything to both, so one relay going down changes nothing. A third one, on
+//   the ordinary web port, is the way in for networks that block the other two.
 // - One device at a time runs the table. It is the only one that applies moves
 //   and it sends out the whole table after each one, so nobody can overwrite
 //   anybody else. Everyone else sends their move to it and keeps resending
@@ -15,12 +16,22 @@
 import { apply } from './engine.js';
 import { autoStep } from './bots.js';
 
-const RELAYS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+// The first two carry every table. Some office, school and hotel networks block
+// their ports, so the spare sits on the port every website uses. It stays silent
+// until somebody at the table can't reach the other two.
+const RELAYS = [
+  { url: 'wss://broker.hivemq.com:8884/mqtt' },
+  { url: 'wss://broker.emqx.io:8084/mqtt' },
+  { url: 'wss://public.cloud.shiftr.io/mqtt', login: 'public', spare: true },
+];
 
 const BEAT = 2500; // how often each device says it is here
 const GONE = 9000; // not heard for this long: shown as away
 const TAKEOVER = 8000; // host not heard for this long: next device takes over
 const KEEP = 12 * 3600e3; // how long a table can be picked up again
+const DEAD = 9000; // a relay that owes an answer for this long is dropped
+const STUCK = 4000; // and after this long it stops counting as working
+const SPARE = 20000; // keep using the spare this long after someone needed it
 
 // ---------- small tools ----------
 
@@ -85,8 +96,10 @@ function packet(head, body) {
 }
 
 class Relay {
-  constructor(url, topic, onMessage) {
+  constructor({ url, login, spare }, topic, onMessage) {
     this.url = url;
+    this.login = login; // the name and password are the same word
+    this.spare = !!spare;
     this.topic = topic;
     this.onMessage = onMessage;
     this.tries = 0;
@@ -104,12 +117,16 @@ class Relay {
     }
     this.ws = ws;
     this.buf = new Uint8Array(0);
-    this.openedAt = this.heardAt = this.sentAt = Date.now();
+    this.openedAt = this.heardAt = Date.now();
+    this.owedAt = 0; // when we first said something that hasn't been answered yet
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => ws.send(packet(0x10, bytes(str('MQTT'), [4, 2, 0, 40], str('patta' + randomId(14)))));
+    const who = this.login ? bytes(str(this.login), str(this.login)) : [];
+    const hello = bytes(str('MQTT'), [4, this.login ? 0xc2 : 2, 0, 40], str('patta' + randomId(14)), who);
+    ws.onopen = () => ws.send(packet(0x10, hello));
     ws.onmessage = (e) => {
       if (ws !== this.ws) return;
       this.heardAt = Date.now();
+      this.owedAt = 0;
       this.read(new Uint8Array(e.data));
     };
     ws.onclose = ws.onerror = () => ws === this.ws && this.drop();
@@ -146,14 +163,19 @@ class Relay {
   check(now) {
     if (!this.ws) return;
     if (!this.ready) {
-      if (now - this.openedAt > 9000) this.drop();
-    } else if (now - this.heardAt > 12000) this.drop();
-    else if (now - this.sentAt > 15000) this.raw(new Uint8Array([0xc0, 0]));
+      if (now - this.openedAt > DEAD) this.drop();
+    } else if (this.owedAt) {
+      if (now - this.owedAt > DEAD) this.drop();
+    } else if (now - this.heardAt > 15000) this.raw(new Uint8Array([0xc0, 0])); // are you there?
+  }
+  // Everything we send comes back to us, so silence means the line is broken.
+  works(now) {
+    return this.ready && !(this.owedAt && now - this.owedAt > STUCK);
   }
   raw(b) {
     if (this.ws && this.ws.readyState === 1) {
       this.ws.send(b);
-      this.sentAt = Date.now();
+      if (!this.owedAt) this.owedAt = Date.now();
     }
   }
   send(payload) {
@@ -218,7 +240,7 @@ export class Room {
     this.relays = [];
     this.pending = null;
     this.hold = 0;
-    this.echoAt = this.linkedAt = this.saidAt = this.askedAt = this.joinAt = 0;
+    this.echoAt = this.linkedAt = this.saidAt = this.askedAt = this.joinAt = this.spareAt = 0;
     this.openedAt = this.tickAt = this.hostAt = Date.now();
     this.doc = null;
     if (table) {
@@ -265,7 +287,18 @@ export class Room {
   get missing() {
     return !this.doc && this.linked && Date.now() - this.linkedAt > 6500;
   }
-  // This network won't let the game through.
+  // Neither of the two usual relays works from here, only the spare might.
+  get cutOff() {
+    const now = Date.now();
+    return !this.relays.some((r) => !r.spare && r.works(now));
+  }
+  // The spare is for us, for someone we heard on it lately, or because we have
+  // only just walked in and don't know yet who is here.
+  get useSpare() {
+    const now = Date.now();
+    return this.cutOff || !this.doc || now < this.hold || now - this.spareAt < SPARE;
+  }
+  // This network won't let the game through at all.
   get blocked() {
     return !this.linked && Date.now() - Math.max(this.openedAt, this.echoAt) > 12000;
   }
@@ -403,12 +436,20 @@ export class Room {
     this.key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
     const id = Array.from((await hash('patta topic ' + this.code)).slice(0, 10), (b) => b.toString(16).padStart(2, '0'));
     if (this.closed) return;
-    this.relays = (window.PATTA_RELAYS || RELAYS).map((url) => {
-      const r = new Relay(url, 'patta/1/' + id.join(''), (b) => this.hear(b));
-      r.onReady = () => this.say('hi');
+    this.relays = (window.PATTA_RELAYS || RELAYS).map((where) => {
+      const r = new Relay(where, 'patta/1/' + id.join(''), (b) => this.hear(b));
+      r.onReady = () => (!r.spare || this.useSpare) && this.say('hi');
       return r;
     });
+    this.wrapGoodbye();
+  }
+  // Ready in advance, because a page that is closing has no time to scramble it.
+  async wrapGoodbye() {
     this.bye = await this.seal({ k: 'bye', p: this.me });
+  }
+  send(b) {
+    const all = this.useSpare;
+    for (const r of this.relays) if (all || !r.spare) r.send(b);
   }
   async seal(m) {
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -418,9 +459,8 @@ export class Room {
   async say(k, more) {
     if (!this.key || this.closed) return;
     this.saidAt = Date.now();
-    const m = { k, p: this.me, see: document.hidden ? 0 : 1, at: this.doc ? stamp(this.doc) : null, ...more };
-    const b = await this.seal(m);
-    for (const r of this.relays) r.send(b);
+    const at = this.doc ? stamp(this.doc) : null;
+    this.send(await this.seal({ k, p: this.me, see: document.hidden ? 0 : 1, spare: this.cutOff ? 1 : 0, at, ...more }));
   }
   async hear(b) {
     const tag = b.subarray(0, 12).join();
@@ -450,6 +490,7 @@ export class Room {
       return this.onChange();
     }
     this.people.set(m.p, { at: now, see: !!m.see });
+    if (m.spare) this.spareAt = now; // they can only hear us on the spare
     if (m.k === 'st') {
       const was = this.doc;
       const order = was ? newer(stamp(m.d), stamp(was)) : 1;
@@ -557,7 +598,9 @@ export class Room {
   // ---------- leaving ----------
 
   goodbye() {
-    if (this.bye) for (const r of this.relays) r.send(this.bye);
+    if (!this.bye) return;
+    this.send(this.bye);
+    this.wrapGoodbye();
   }
   async leave() {
     this.left = true;

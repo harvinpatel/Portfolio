@@ -1,6 +1,7 @@
-// A stand-in for the internet: serves the site and runs two message relays
-// on this computer, so tests can switch them off mid-game.
+// A stand-in for the internet: serves the site and runs message relays on this
+// computer, so tests can switch them off mid-game.
 import { createServer } from 'node:http';
+import { createServer as createTcp } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { Aedes } from 'aedes';
@@ -23,8 +24,11 @@ export async function site(port = 8080, root = process.cwd()) {
   return s;
 }
 
-export async function relay(port) {
+export async function relay(port, login) {
   const broker = await Aedes.createBroker();
+  let carried = 0;
+  broker.on('publish', (_, client) => client && carried++);
+  if (login) broker.authenticate = (_, name, pass, done) => done(null, name === login && String(pass) === login);
   let http;
   const up = async () => {
     http = createServer();
@@ -43,12 +47,20 @@ export async function relay(port) {
     await new Promise((r) => http.close(r));
   };
   await up();
-  return { up, down, url: `ws://localhost:${port}/mqtt` };
+  return { up, down, url: `ws://localhost:${port}/mqtt`, carried: () => carried };
+}
+
+// A strict firewall: the connection opens and then nothing ever comes back.
+export async function wall(port) {
+  const s = createTcp((c) => c.on('error', () => {}));
+  await new Promise((r) => s.listen(port, r));
+  return { url: `ws://localhost:${port}/mqtt` };
 }
 
 if (process.argv[1] === new URL(import.meta.url).pathname) {
   await site(8080);
   const a = await relay(9001);
   const b = await relay(9002);
-  console.log('http://localhost:8080 with relays', a.url, b.url);
+  const c = await relay(9003, 'public');
+  console.log('http://localhost:8080 with relays', a.url, b.url, 'and the spare', c.url);
 }
