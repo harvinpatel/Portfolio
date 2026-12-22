@@ -1,0 +1,298 @@
+// Plays real tables in real browsers: one browser profile per player, all going
+// through two local relays. Needs Chrome: set CHROME if it isn't in the usual place.
+//   npm run test:table            everything
+//   npm run test:table -- join    one scenario
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { relay, site } from './local.mjs';
+
+const only = process.argv[2];
+const web = await site(8080);
+const relays = [await relay(9001), await relay(9002)];
+const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const problems = [];
+
+async function person(name, speed = 6, ctx) {
+  const context = ctx || (await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true }));
+  const page = await context.newPage();
+  page.on('pageerror', (e) => problems.push(`${name}: ${e.message}`));
+  await page.addInitScript(([r, s]) => {
+    window.PATTA_RELAYS = r;
+    window.PATTA_SPEED = s;
+  }, [relays.map((r) => r.url), speed]);
+  page.who = name;
+  return page;
+}
+async function start(page, game) {
+  await page.goto('http://localhost:8080/');
+  await page.fill('.field input', page.who);
+  await page.click(`.game:nth-child(${game === 'mk' ? 2 : 1}) .main`);
+  await page.waitForSelector('.lobby');
+  return (await page.textContent('.bigcode')).trim();
+}
+async function ready(page, code) {
+  await page.goto(`http://localhost:8080/#${code}`);
+  await page.fill('.field input', page.who);
+}
+const join = (page) => page.click('.joinrow .btn');
+const state = (page) => page.evaluate(() => (window.pattaRoom && window.pattaRoom.doc ? JSON.parse(JSON.stringify(window.pattaRoom.doc)) : null)).catch(() => null);
+const press = (page, text) => page.evaluate((x) => {
+  const b = [...document.querySelectorAll('button')].find((q) => q.textContent.trim().startsWith(x) && !q.disabled);
+  if (b) b.click();
+  return !!b;
+}, text);
+async function until(what, test, ms = 20000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    if (await test()) return Date.now() - t0;
+    await sleep(60);
+  }
+  throw new Error(`Timed out waiting until ${what}`);
+}
+
+// One tap's worth of play, through the same buttons a person uses.
+const tapOnce = (page) => page.evaluate(() => {
+  const $ = (q) => document.querySelector(q);
+  const all = (q) => [...document.querySelectorAll(q)];
+  const any = (list) => list[Math.floor(Math.random() * list.length)];
+  const box = $('.callbox');
+  if (box) {
+    if (!$('.suits .on')) return void any(all('.suits button')).click();
+    const go = box.querySelector('.wide');
+    if (!go.disabled) return void go.click();
+    const free = all('.ranks button').filter((x) => !x.disabled && !x.classList.contains('on'));
+    if (!free.length || Math.random() < 0.2) return void any(all('.tabs button')).click();
+    return void any(free).click();
+  }
+  const bidding = $('.bidding');
+  if (bidding) {
+    const b = [...bidding.querySelectorAll('.acts > .btn')];
+    return void (b[0].disabled || Math.random() < 0.35 ? b[1] : b[0]).click();
+  }
+  const main = $('.prompt .btn.main');
+  if (main) return void (main.disabled || main.click());
+  const ask = all('.prompt .btn').find((x) => x.textContent.includes('Ask for trump'));
+  if (ask && Math.random() < 0.5) return void ask.click();
+  const live = all('.hand .live');
+  if (live.length) any(live).click();
+}).catch(() => {});
+
+// Everyone keeps playing until `stop` is true.
+async function playOn(pages, stop, ms = 240000) {
+  const t0 = Date.now();
+  let done = false;
+  await Promise.all(pages.map(async (p) => {
+    while (!done) {
+      if (Date.now() - t0 > ms) throw new Error(`${p.who} got stuck: ${JSON.stringify(await p.evaluate(() => (document.querySelector('.prompt') || document.body).textContent.slice(0, 160)).catch(() => 'closed'))}`);
+      if (await stop()) { done = true; return; }
+      await tapOnce(p);
+      await sleep(90 + Math.random() * 60);
+    }
+  }));
+}
+const handDone = (page) => async () => {
+  const d = await state(page);
+  return !!d && !!d.s.hand && d.s.hand.phase === 'done';
+};
+async function agree(pages) {
+  await until('everyone has the same table', async () => {
+    const all = await Promise.all(pages.map(state));
+    return all.every((d) => d && d.e === all[0].e && d.v === all[0].v);
+  });
+  const all = await Promise.all(pages.map(state));
+  for (const d of all) assert.deepEqual(d.s, all[0].s);
+  assert.equal((await Promise.all(pages.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).filter(Boolean).length, 1, 'exactly one device runs the table');
+  return all[0];
+}
+const close = (pages) => Promise.all([...new Set(pages.map((p) => p.context()))].map((c) => c.close()));
+
+const scenarios = {
+  // The bug that sank the old Kachuful site: people joining together overwrote each other.
+  async join() {
+    for (let round = 1; round <= 5; round++) {
+      const host = await person('Host');
+      const code = await start(host, 'kt');
+      const others = await Promise.all(Array.from({ length: 7 }, (_, i) => person('Cousin' + i)));
+      await Promise.all(others.map((p) => ready(p, code)));
+      await Promise.all(others.map(join)); // all seven in the same instant
+      const ms = await until('all eight are seated everywhere', async () => (await Promise.all([host, ...others].map(state))).every((d) => d && d.s.seats.length === 8));
+      const d = await agree([host, ...others]);
+      assert.equal(new Set(d.s.seats.map((s) => s.name)).size, 8);
+      console.log(`   round ${round}: 7 people joined at once, all seated on every phone in ${ms} ms`);
+      await close([host, ...others]);
+    }
+  },
+
+  async eight() {
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal', 'Dev', 'Nisha', 'Jay', 'Pooja'].map((n) => person(n)));
+    await Promise.all(others.map((p) => ready(p, code)));
+    await Promise.all(others.map(join));
+    await until('eight seated', async () => ((await state(host)) || { s: { seats: [] } }).s.seats.length === 8);
+    await press(host, 'Deal the cards');
+    const all = [host, ...others];
+    await playOn(all, handDone(host));
+    const d = await agree(all);
+    assert.equal(d.s.hand.past.length, 13);
+    assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 500);
+    const seen = await Promise.all(all.map((p) => p.textContent('.scores tbody')));
+    console.log(`   eight people, two decks, 104 cards played, 500 points, ${d.s.hand.result.made ? 'bid made' : 'bid missed'}, ${d.s.hand.review.length} mistakes found`);
+    assert.ok(seen.every((x) => x.includes(String(d.s.hand.result.amt))));
+    // two people press "deal" at the same moment: one new hand, not two
+    await Promise.all([press(others[0], 'Deal the next hand'), press(others[3], 'Deal the next hand')]);
+    await until('hand two is dealt', async () => ((await state(host)).s.hand || {}).no === 2);
+    await sleep(1500);
+    assert.equal((await agree(all)).s.hand.no, 2);
+    await close(all);
+  },
+
+  async relays() {
+    const host = await person('Harvin');
+    const code = await start(host, 'mk');
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n)));
+    for (const p of others) { await ready(p, code); await join(p); }
+    await until('four seated', async () => ((await state(host)) || { s: { seats: [] } }).s.seats.length === 4);
+    await press(host, 'Deal the cards');
+    const all = [host, ...others];
+    const tricks = (n) => async () => { const d = await state(others[0]); return d.s.hand && (d.s.hand.past.length >= n || d.s.hand.phase === 'done'); };
+    await playOn(all, tricks(3));
+    await relays[0].down();
+    console.log('   first relay down after 3 tricks');
+    await playOn(all, tricks(6));
+    await relays[0].up();
+    await until('first relay is back', async () => (await Promise.all(all.map((p) => p.evaluate(() => window.pattaRoom.relays.every((r) => r.ready))))).every(Boolean), 30000);
+    await relays[1].down();
+    console.log('   first relay back, second relay down after 6 tricks');
+    await playOn(all, handDone(host));
+    await relays[1].up();
+    const d = await agree(all);
+    assert.equal(d.s.hand.past.length, 13);
+    console.log('   hand finished, all four phones agree');
+    await close(all);
+  },
+
+  async dropout() {
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n)));
+    for (const p of others) { await ready(p, code); await join(p); }
+    await until('four seated', async () => ((await state(host)) || { s: { seats: [] } }).s.seats.length === 4);
+    await press(host, 'Deal the cards');
+    const all = [host, ...others];
+    const tricks = (n) => async () => { const d = await state(others[0]); return d.s.hand && (d.s.hand.past.length >= n || d.s.hand.phase === 'done'); };
+    await playOn(all, tricks(2));
+
+    // 1. the person running the table loses signal without warning
+    await host.evaluate(() => { const r = window.pattaRoom; clearInterval(r.timer); clearTimeout(r.auto); r.goodbye = () => {}; r.relays.forEach((x) => { x.dead = true; x.shut(); clearTimeout(x.timer); }); });
+    let ms = await until('someone else runs the table', async () => (await Promise.all(others.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).some(Boolean), 20000);
+    console.log(`   host vanished: another phone took over in ${(ms / 1000).toFixed(1)} s`);
+
+    // 2. the others put a bot in the empty chair and carry on
+    await playOn(others, async () => { await press(others[1], 'Let a bot play for them'); return tricks(5)(); });
+    assert.ok((await agree(others)).s.seats[0].auto);
+
+    // 3. they come back on the same phone and get their chair back
+    const back = await person('Harvin', 6, host.context());
+    await host.close();
+    await back.goto(`http://localhost:8080/#${code}`);
+    await back.fill('.field input', 'Harvin');
+    await join(back);
+    ms = await until('Harvin has his seat back', async () => { const d = await state(back); return d && d.s.seats[0].name === 'Harvin' && !d.s.seats[0].bot && !d.s.seats[0].auto; });
+    console.log(`   back in the same seat ${(ms / 1000).toFixed(1)} s after rejoining`);
+    const now = [back, ...others];
+    await playOn(now, tricks(8));
+
+    // 4. everybody refreshes the page, one after another, mid-hand
+    for (const p of now) { await p.reload(); await until(`${p.who} is back after a refresh`, async () => { const d = await state(p); return d && d.s.phase === 'play'; }); }
+    console.log('   all four refreshed mid-hand');
+    await playOn(now, handDone(others[0]));
+    const d = await agree(now);
+    assert.equal(d.s.hand.past.length, 13);
+    assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 250);
+    console.log('   hand finished with 250 points accounted for, all four phones agree');
+
+    // 5. the host closes the tab on purpose: no waiting around
+    const boss = (await Promise.all(now.map(async (p) => [p, await p.evaluate(() => window.pattaRoom.hosting)]))).find(([, x]) => x)[0];
+    await boss.close();
+    const left = now.filter((p) => p !== boss);
+    ms = await until('the table moves on after a closed tab', async () => (await Promise.all(left.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).some(Boolean));
+    console.log(`   host closed the tab: handed over in ${(ms / 1000).toFixed(1)} s`);
+    await close(left);
+  },
+
+  async sleepers() {
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n)));
+    for (const p of others) { await ready(p, code); await join(p); }
+    await until('four seated', async () => ((await state(host)) || { s: { seats: [] } }).s.seats.length === 4);
+    const all = [host, ...others];
+    const hide = (p, x) => p.evaluate((h) => { Object.defineProperty(document, 'hidden', { value: h, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }, x);
+    await press(host, 'Deal the cards');
+    let changes = 0;
+    let going = true;
+    // phones lock and unlock at random the whole way through
+    const chaos = (async () => {
+      while (going) {
+        const p = all[Math.floor(Math.random() * all.length)];
+        await hide(p, true).catch(() => {});
+        await sleep(300 + Math.random() * 900);
+        await hide(p, false).catch(() => {});
+        changes++;
+        await sleep(200);
+      }
+    })();
+    await playOn(all, handDone(others[1]));
+    going = false;
+    await chaos;
+    for (const p of all) await hide(p, false);
+    const d = await agree(all);
+    assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 250);
+    console.log(`   phones locked and unlocked ${changes} times, the table changed hands ${d.e - 1} times, hand finished cleanly`);
+    await close(all);
+  },
+
+  async late() {
+    const host = await person('Harvin');
+    const code = await start(host, 'mk');
+    await press(host, 'Add 3 bots');
+    await until('bots', async () => (await state(host)).s.seats.length === 4);
+    await press(host, 'Deal the cards');
+    await until('dealt', async () => (await state(host)).s.phase === 'play');
+    const p = await person('Late');
+    await ready(p, code);
+    await join(p);
+    await until('watching', async () => { const d = await state(p); return d && d.s.wait.length === 1; });
+    await p.waitForSelector('.prompt .btn');
+    await p.click('.prompt .btn');
+    await until('seated', async () => (await state(host)).s.seats.some((s) => s.name === 'Late' && !s.bot));
+    console.log('   joined mid-hand and took over a bot');
+    const wrong = await person('Wrong');
+    await ready(wrong, code === 'BBBB' ? 'CCCC' : 'BBBB');
+    await join(wrong);
+    await wrong.waitForSelector('text=No table open at', { timeout: 15000 });
+    console.log('   wrong code says so');
+    await close([host, p, wrong]);
+  },
+};
+
+let failed = 0;
+for (const [name, run] of Object.entries(scenarios)) {
+  if (only && only !== name) continue;
+  const t0 = Date.now();
+  console.log(name);
+  try {
+    await run();
+    console.log(`   ok, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+  } catch (err) {
+    failed++;
+    console.log(`   FAILED: ${err.message.split('\n').slice(0, 6).join('\n   ')}`);
+    await Promise.all(browser.contexts().map((c) => c.close()));
+  }
+}
+if (problems.length) console.log('page errors:', [...new Set(problems)]);
+await browser.close();
+web.close();
+process.exit(failed || problems.length ? 1 : 0);

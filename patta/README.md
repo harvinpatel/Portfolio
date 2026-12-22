@@ -1,0 +1,65 @@
+# Patta
+
+Kali Teeri and Mindi Kot online. One person starts a table, sends the link or the four-letter code, and everyone plays from their own phone or laptop. No sign-ups.
+
+**Play:** https://harvinpatel.github.io/Portfolio/patta/
+
+## What it does
+
+- **Tables:** 4 to 8 players for Kali Teeri, 4, 6 or 8 for Mindi Kot. One deck for up to six players, two decks for seven or eight, or two decks at any size if you like. 2s are left out when the deal would be uneven. Bots fill empty seats.
+- **Points counter:** points in hand and the target for both sides, all through the hand. The ring shows the same thing.
+- **Every hand is played to the last card.** Then the referee lists each player's mistakes and what they cost.
+- **Learn it:** a practice hand with a coach, for each game.
+- **Past games:** every game is saved on the device you play on. Put in your email once and the points arrive after each game.
+
+## House rules it plays by
+
+| | Default | Can be changed in the lobby |
+|---|---|---|
+| 3 of spades | Worth 30, ranks as a normal 3 | Or it beats every card |
+| Lowest bid | 150 with one deck, 300 with two | 130 or 170 (260 or 340) |
+| Bheru called | 1 for 4 or 5 players, 2 for 6 or 7, 3 for 8 | 1 to 3, depending on the table |
+| Two decks | First other player to put the called card down is the bheru | |
+| Same card twice in a trick | The later one wins | |
+| Bid made | Bidder and bheru each score the bid | |
+| Bid missed | Everyone else scores the bid | |
+| Mindi Kot trump | Cut sir: the first card thrown off suit sets it | Or bandh sir: one player hides it |
+| Mindi Kot winner | More tens, then more tricks. Every ten is a kot | |
+
+## How multiplayer works
+
+There is no server. GitHub Pages only hands out the files.
+
+Every device connects to two free public message relays (HiveMQ and EMQX) and sends everything to both, scrambled with the table code. One device at a time runs the table: it checks each move, applies it, and sends the whole table back out. The others resend a move until they see it confirmed. If the device running the table goes quiet, the next player's device takes over within about ten seconds, from the same state everyone already has.
+
+Two things to know:
+
+- It's made for people who trust each other. Every phone holds the whole table, so someone who digs through the browser's developer tools could find other hands.
+- Some office, school and hotel Wi-Fi blocks the ports the relays use (8884 and 8084). Mobile data works.
+
+The relays are the two addresses at the top of `src/net.js`. A private relay from either company can go there instead.
+
+## Changing it
+
+```
+npm install
+npm test               # rules, bots and referee
+npm run build          # turns src/ into index.html, app.js and style.css
+npm run test:table     # plays real tables in Chrome, with relays and phones failing on purpose
+```
+
+Commit the built files too, but not `node_modules`: Pages serves this folder straight from the `main` branch. If the game moves to another address, change `SITE` in `build.mjs` and build again.
+
+| File | What's in it |
+|---|---|
+| `src/cards.js` | Cards, decks, who takes a trick |
+| `src/engine.js` | The rules of both games |
+| `src/review.js` | The referee that finds mistakes |
+| `src/bots.js` | How bots bid and play |
+| `src/net.js` | Rooms, relays, taking over when someone drops |
+| `src/app.jsx` | Home, lobby, menus |
+| `src/table.jsx` | The card table |
+| `src/results.jsx`, `src/records.js` | Results, past games, email |
+| `src/tutorial.jsx` | The practice hands |
+
+Fonts are Shrikhand and Hind Vadodara, both under the Open Font License (`fonts/LICENSE.txt`).

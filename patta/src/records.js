@@ -1,0 +1,158 @@
+// Every game is kept on this device, and the points can be emailed as a record.
+//
+// The email goes through FormSubmit (formsubmit.co), a free service that turns a
+// post from a web page into an email. The address is typed in by whoever wants
+// the points, stays on their own device, and has to be confirmed once from
+// their inbox before anything is delivered.
+
+import { GAMES, decksFor } from './engine.js';
+import { store } from './net.js';
+
+const SERVICE = 'https://formsubmit.co/ajax/';
+const STALE = 2 * 3600e3; // a game nobody has touched for this long counts as finished
+
+const names = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
+const changed = () => dispatchEvent(new Event('patta:records'));
+
+export const games = () => store.get('games', []);
+export const mail = () => store.get('mail'); // { to, since, ok }
+
+// Called after every hand and when the game ends.
+export function keep(t) {
+  const m = t.match;
+  if (!m || !m.log.length) return;
+  const list = games();
+  const i = list.findIndex((g) => g.id === m.id);
+  const old = list[i];
+  const over = t.phase === 'over';
+  if (old && old.log.length === m.log.length && old.over === over) return;
+  const g = {
+    id: m.id,
+    at: old ? old.at : Date.now(),
+    last: Date.now(),
+    sent: old ? old.sent : 0,
+    over,
+    game: t.game,
+    decks: decksFor(t.seats.length, t.opts),
+    names: t.seats.map((s) => s.name),
+    people: t.seats.filter((s) => !s.bot).length,
+    scores: m.scores,
+    wins: m.wins,
+    kots: m.kots,
+    slips: m.slips,
+    log: m.log,
+  };
+  if (old) list[i] = g;
+  else list.unshift(g);
+  store.set('games', list.slice(0, 200));
+  changed();
+}
+
+const mark = (id, patch) => {
+  store.set('games', games().map((g) => (g.id === id ? { ...g, ...patch } : g)));
+  changed();
+};
+
+// ---------- a game in words ----------
+
+export const when = (g) => new Date(g.at).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+const teamNames = (g, x) => names(g.names.filter((_, i) => i % 2 === x));
+
+// Best first: [name, points] for Kali Teeri, [team, hands won, kots] for Mindi Kot.
+export function standings(g) {
+  if (g.game === 'mk') return [0, 1].map((x) => [teamNames(g, x), g.wins[x], g.kots[x]]).sort((a, b) => b[1] - a[1] || b[2] - a[2]);
+  return g.names.map((n, i) => [n, g.scores[i]]).sort((a, b) => b[1] - a[1]);
+}
+export function headline(g) {
+  const s = standings(g);
+  const top = s.filter((x) => x[1] === s[0][1]).map((x) => x[0]);
+  if (g.game === 'mk') return top.length > 1 ? `A tie, ${s[0][1]} each` : `${top[0]} won ${s[0][1]} to ${s[1][1]}`;
+  return `${names(top)} ${top.length > 1 ? 'tied' : 'won'} with ${s[0][1]}`;
+}
+export function handLine(g, x) {
+  if (g.game === 'mk') {
+    const { tens, tricks } = x;
+    if (x.team === null) return 'A draw';
+    const lost = 1 - x.team;
+    const how = !tens[lost] ? 'a kot, every ten' : tens[0] === tens[1] ? `${tens[0]} tens each, ${tricks[x.team]} tricks to ${tricks[lost]}` : `${tens[x.team]} tens to ${tens[lost]}`;
+    return `${teamNames(g, x.team)}: ${how}`;
+  }
+  const side = x.side.map((i) => g.names[i]);
+  const rest = g.names.filter((_, i) => !x.side.includes(i));
+  const made = x.got >= x.amt;
+  const team = side.length > 1 ? `${side[0]} with ${names(side.slice(1))}` : side[0];
+  return `${team} bid ${x.amt}, took ${x.got}. ${made ? `Made it, ${x.amt} each.` : `Missed it, ${x.amt} each to ${names(rest)}.`}`;
+}
+export function slipLine(g) {
+  const unit = g.game === 'mk' ? 10 : 1;
+  const list = g.names.map((n, i) => [n, g.slips[i] / unit]).filter((x) => x[1]).sort((a, b) => b[1] - a[1]);
+  return list.map(([n, x]) => `${n} ${x}`).join(', ');
+}
+const about = (g) => `${GAMES[g.game].name}, ${g.names.length} players, ${g.decks === 1 ? 'one deck' : 'two decks'}, ${g.log.length} ${g.log.length === 1 ? 'hand' : 'hands'}`;
+
+function rows(g) {
+  const out = { Game: about(g), Played: when(g), Result: headline(g) };
+  standings(g).forEach(([who, pts, kots], i) => {
+    out[`${i + 1}. ${who}`] = g.game === 'mk' ? `${pts} hands won, ${kots} kots` : `${pts} points`;
+  });
+  g.log.forEach((x, i) => {
+    out[`Hand ${i + 1}`] = handLine(g, x);
+  });
+  if (slipLine(g)) out[g.game === 'mk' ? 'Tens lost to mistakes' : 'Points lost to mistakes'] = slipLine(g);
+  return out;
+}
+const subject = (g) => `Patta: ${headline(g)} (${GAMES[g.game].name}, ${new Date(g.at).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })})`;
+export const mailLink = (g, to = '') =>
+  `mailto:${to}?subject=${encodeURIComponent(subject(g))}&body=${encodeURIComponent(Object.entries(rows(g)).map(([k, v]) => `${k}: ${v}`).join('\n'))}`;
+
+// ---------- sending ----------
+
+export const validEmail = (s) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
+export function setMail(to) {
+  store.set('mail', to ? { to, since: Date.now() - 12 * 3600e3, ok: false } : null);
+  changed();
+}
+
+// Resolves to 'sent', 'confirm' (waiting for the one-time confirmation) or 'failed'.
+export async function send(g) {
+  const m = mail();
+  if (!m) return 'failed';
+  let x;
+  try {
+    const r = await fetch(SERVICE + encodeURIComponent(m.to), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ _subject: subject(g), _template: 'table', _captcha: 'false', ...rows(g) }),
+    });
+    x = await r.json();
+  } catch {
+    return 'failed';
+  }
+  if (String(x.success) === 'true') {
+    store.set('mail', { ...mail(), ok: true });
+    mark(g.id, { sent: Date.now() });
+    return 'sent';
+  }
+  return /activat|confirm/i.test(x.message || '') ? 'confirm' : 'failed';
+}
+
+// Send whatever is finished and hasn't gone out yet. Games against bots only
+// are kept but not emailed.
+let sending = false;
+export async function sendWaiting() {
+  const m = mail();
+  if (!m || sending) return null;
+  sending = true;
+  let last = null;
+  try {
+    for (const g of games().reverse()) {
+      const done = g.over || Date.now() - g.last > STALE;
+      if (g.sent || !done || g.people < 2 || g.at < m.since) continue;
+      last = await send(g);
+      if (last !== 'sent') break;
+    }
+  } finally {
+    sending = false;
+  }
+  return last;
+}

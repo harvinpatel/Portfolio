@@ -1,0 +1,19 @@
+{
+  "name": "patta",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Kali Teeri and Mindi Kot online, with room codes",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/engine.test.mjs",
+    "test:table": "node build.mjs && node test/table.e2e.mjs"
+  },
+  "devDependencies": {
+    "aedes": "^2.2.0",
+    "esbuild": "^0.25.0",
+    "playwright-core": "^1.60.0",
+    "preact": "^10.26.0",
+    "ws": "^8.18.0"
+  }
+}
