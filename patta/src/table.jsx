@@ -15,6 +15,7 @@ import {
   minNextBid,
   mustBid,
   mySide,
+  playedOwn,
   sidesKnown,
   surelyBheru,
   teamTally,
@@ -243,7 +244,7 @@ function Counter({ t, seat }) {
         <span class="calls">
           Bheru{' '}
           {h.calls.map((c) => (
-            <Chip key={c} c={c} nth={h.found[c] === undefined && nth(t, c, h.second)} cls={h.found[c] !== undefined ? 'found' : ''} />
+            <Chip key={c} c={c} nth={h.found[c] === undefined && (playedOwn(h, c) ? 'other' : nth(t, c, h.second))} cls={h.found[c] !== undefined ? 'found' : ''} />
           ))}
         </span>
         {h.shown.length > 0 && <small>{h.shown.map(who).join(', ')}</small>}

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deckFor, face, points } from '../src/cards.js';
 import {
-  GAMES, apply, canOpen, deckOf, decksFor, holdsCall, legal, matesFor, minNextBid, mySide, newTable, setRandom,
+  GAMES, apply, canOpen, deckOf, decksFor, holdsCall, legal, matesFor, minNextBid, mySide, newTable, playedOwn, setRandom,
   sidesKnown, surelyBheru, teamTally, totalPoints,
 } from '../src/engine.js';
 import { autoStep, botMove } from '../src/bots.js';
@@ -223,7 +223,9 @@ test("two decks: once the bidder's own copy is down, the other holder is certain
   const x = { trump: 'C', calls: ['AH'], found: {}, shown: [], bid: bidding(300) };
   let t = setUp('kt', ['AH 9S', '4H 6S', 'AH2 7S', '6H 8S'], x, { decks: 2 });
   assert.equal(mySide(t, 2), 0);
+  assert.equal(playedOwn(t.hand, 'AH'), false);
   t = playAll(t, ['AH']);
+  assert.equal(playedOwn(t.hand, 'AH'), true);
   assert.deepEqual([t.hand.flash.kind, t.hand.shown], ['own', []]); // the table says whose it was
   assert.equal(mySide(t, 2), 1);
   assert.equal(sidesKnown(t, 1), false);

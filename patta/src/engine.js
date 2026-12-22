@@ -163,6 +163,10 @@ const unfound = (h) => h.calls.filter((f) => h.found[f] === undefined);
 // With two decks the bidder says whether the 1st or the 2nd copy played finds the bheru.
 export const wantsSecond = (h, f) => (h.second || []).includes(f);
 
+// The bidder has already played their own copy, so it's the other one they are waiting for.
+export const playedOwn = (h, f) =>
+  [...h.past.flatMap((k) => k.p), ...h.trick.plays.map((p) => [p.seat, p.card])].some(([s, c]) => s === h.bid.by && face(c) === f);
+
 // Called cards this seat still holds. With one deck that makes them the bheru.
 // With two it depends on when the other copy comes down.
 export const holdsCall = (t, seat) =>
