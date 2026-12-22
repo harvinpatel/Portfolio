@@ -274,6 +274,15 @@ test('bandh sir: ask, the card goes back, you must cut, earlier cards of that su
   assert.equal(t.hand.trick.win, 2); // the king went down before the trump was opened
 });
 
+test('bandh sir: the hidden trump turns out to be the suit that was led, so the highest of it wins', () => {
+  let t = setUp('mk', ['6H 2S', 'KH 4S', '9S 6C', '7S 8S'], { hidden: { seat: 3, card: '3H' } }, { sir: 'bandh' });
+  t = playAll(t, ['6H', 'KH', '9S']);
+  t = apply(t, { id: 'p3' }, { type: 'open' });
+  assert.deepEqual([t.hand.trump, legal(t, 3)], ['H', ['3H']]);
+  t = playAll(t, ['3H']);
+  assert.equal(t.hand.trick.win, 1); // the king, not the three that came after the trump was named
+});
+
 test('bandh sir: nobody asks, so the highest card of the suit led wins', () => {
   let t = setUp('mk', ['9H 2S', 'KD 4S', '6D 6C', 'QH 7S'], { hidden: { seat: 3, card: '9D' } }, { sir: 'bandh' });
   t = playAll(t, ['9H', 'KD', '6D', 'QH']);
@@ -320,6 +329,93 @@ test('lobby: a person joining takes a bot chair, and a late joiner can take over
   assert.equal(t.wait.length, 0);
   t = apply(t, { id: 'px' }, { type: 'leave' });
   assert.equal(t.seats[2].bot, true); // a bot finishes the hand for them
+});
+
+test('lobby: when all eight chairs are taken the ninth person queues, and sits down when one frees up', () => {
+  let t = table('kt', 8);
+  t = apply(t, { id: 'ninth' }, { type: 'join', name: 'Ninth' });
+  t = apply(t, { id: 'tenth' }, { type: 'join', name: 'Tenth' });
+  assert.equal(t.seats.length, 8);
+  assert.deepEqual(t.wait.map((w) => w.name), ['Ninth', 'Tenth']);
+  t = apply(t, { id: 'ninth' }, { type: 'join', name: 'Ninth' }); // asking again doesn't lose your place
+  t = apply(t, { id: 'p3' }, { type: 'leave' });
+  assert.equal(t.seats.at(-1).id, 'ninth');
+  t = apply(t, me('p0'), { type: 'remove', id: 'p1' });
+  assert.equal(t.seats.at(-1).id, 'tenth');
+  assert.deepEqual([t.seats.length, t.wait.length], [8, 0]);
+  t = apply(t, { id: 'late' }, { type: 'join', name: 'Late' });
+  t = apply(t, { id: 'late' }, { type: 'leave' }); // gave up waiting
+  assert.equal(t.wait.length, 0);
+});
+
+test('names: two people never share one, emoji stay whole, bots make way', () => {
+  let t = newTable('kt');
+  const sit = (id, name) => (t = apply(t, me(id), { type: 'join', name })).seats.find((s) => s.id === id).name;
+  assert.equal(sit('a', 'Meet'), 'Meet');
+  assert.equal(sit('b', ' meet '), 'meet 2');
+  assert.equal(sit('c', 'Meet'), 'Meet 3');
+  assert.equal(sit('b', 'meet'), 'meet 2'); // coming back doesn't change it
+  assert.equal(sit('a', 'Meet'), 'Meet');
+  assert.equal(sit('d', '   '), 'Player');
+  assert.equal(sit('e', 'Harvin Patel 🔥🔥'), 'Harvin Patel 🔥');
+  assert.equal(sit('f', 'abc\ud83d'), 'abc'); // half an emoji
+  assert.doesNotThrow(() => t.seats.forEach((s) => encodeURIComponent(s.name)));
+  t = apply(newTable('kt'), me('a'), { type: 'join', name: 'Harvin' });
+  for (let i = 0; i < 3; i++) t = apply(t, me('a'), { type: 'bot' });
+  assert.deepEqual(t.seats.map((s) => s.name), ['Harvin', 'Popat', 'Champak', 'Chhagan']);
+  t = apply(t, { id: 'b' }, { type: 'join', name: 'Popat' }); // takes the last bot's chair
+  assert.equal(new Set(t.seats.map((s) => s.name)).size, 4);
+  assert.equal(t.seats[3].name, 'Popat');
+});
+
+test('a bot covers for someone who stopped playing until they say they are back', () => {
+  let t = start('mk', 4);
+  const s = t.hand.turn;
+  assert.equal(autoStep(t), null);
+  t = apply(t, me('p' + ((s + 1) % 4)), { type: 'auto', seat: s, on: true, idle: true });
+  assert.equal(t.seats[s].auto, 'idle');
+  assert.equal(autoStep(t).action.type, 'play');
+  t = apply(t, { id: 'p' + s }, { type: 'join', name: 'P' + s });
+  assert.equal(t.seats[s].auto, false);
+  assert.equal(autoStep(t), null);
+});
+
+test('taps that come too late do nothing: the seats moved, the move was made, someone else tapped first', () => {
+  let t = table('kt', 5);
+  t = apply(t, { id: 'p1' }, { type: 'leave' }); // everyone below moves up one
+  t = apply(t, me('p0'), { type: 'remove', id: 'p2' });
+  assert.deepEqual(t.seats.map((s) => s.id), ['p0', 'p3', 'p4']);
+  t = apply(t, me('p0'), { type: 'remove', id: 'p2' });
+  assert.equal(t.seats.length, 3);
+
+  const same = (a, x) => assert.deepEqual(apply(a, me('p0'), { type: x }), a);
+  t = table('kt', 4);
+  same(t, 'lobby');
+  same(t, 'end');
+  same(t, 'again');
+  t = apply(t, me('p0'), { type: 'start' });
+  same(t, 'start');
+  same(t, 'again');
+
+  const s = t.hand.turn;
+  t = apply(t, { id: 'p' + s }, { type: 'bid', amt: 160 });
+  t = apply(t, me('p' + ((s + 1) % 4)), { type: 'auto', seat: s, on: true, idle: true });
+  assert.equal(t.seats[s].auto, false); // they had just bid, so no bot
+});
+
+test('one person can be the bheru for two called cards, which leaves the side one short', () => {
+  let t = setUp('kt', ['9H 4D', 'AH AD', '7H 7D', '6H 6D'], {
+    trump: 'C', calls: ['AH', 'AD'], found: {}, shown: [], bid: bidding(150), pts: [100, 40, 45, 25],
+    past: Array.from({ length: 11 }, () => ({ w: 0, p: [] })),
+  });
+  t = collect(playAll(t, ['9H', 'AH', '7H', '6H']));
+  assert.equal(t.hand.flash.kind, 'bheru');
+  t = playAll(t, ['AD']);
+  assert.deepEqual([t.hand.flash.kind, t.hand.flash.seat, t.hand.shown], ['again', 1, [1]]);
+  t.seats.forEach((s) => (s.bot = true));
+  t = collect(playAll(t, ['7D', '6D', '4D']));
+  assert.deepEqual(t.hand.result.side, [0, 1]);
+  assert.deepEqual(t.match.scores, [150, 150, 0, 0]);
 });
 
 test('ending the game: straight to the lobby before a hand is done, final points after one', () => {

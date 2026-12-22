@@ -27,7 +27,11 @@ export async function site(port = 8080, root = process.cwd()) {
 export async function relay(port, login) {
   const broker = await Aedes.createBroker();
   let carried = 0;
-  broker.on('publish', (_, client) => client && carried++);
+  const pinned = new Set(); // topics with a message kept for people who come later
+  broker.on('publish', (m, client) => {
+    if (client) carried++;
+    if (client && m.retain) m.payload.length ? pinned.add(m.topic) : pinned.delete(m.topic);
+  });
   if (login) broker.authenticate = (_, name, pass, done) => done(null, name === login && String(pass) === login);
   let http;
   const up = async () => {
@@ -47,7 +51,7 @@ export async function relay(port, login) {
     await new Promise((r) => http.close(r));
   };
   await up();
-  return { up, down, url: `ws://localhost:${port}/mqtt`, carried: () => carried };
+  return { up, down, url: `ws://localhost:${port}/mqtt`, carried: () => carried, pinned: () => pinned.size };
 }
 
 // A strict firewall: the connection opens and then nothing ever comes back.

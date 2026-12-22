@@ -21,6 +21,10 @@ const LONG = { A: 'Ace', K: 'King', Q: 'Queen', J: 'Jack', T: '10' };
 export const cardName = (c) => `${LONG[c[0]] || c[0]} of ${SUIT_NAME[suit(c)]}`;
 
 // A card named inside a sentence or a button.
+// The first letter of a name as people see it, whether that's H, હા or an emoji.
+export const initial = (name) =>
+  (typeof Intl !== 'undefined' && Intl.Segmenter ? [...new Intl.Segmenter().segment(name)][0].segment : Array.from(name)[0]).toUpperCase();
+
 export const Chip = ({ c, nth, cls = '' }) => (
   <span class={`chip ${cls}`} role="img" aria-label={nth ? `${nth} ${cardName(c)}` : cardName(c)}>
     {nth && <i>{nth}</i>}

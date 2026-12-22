@@ -3,6 +3,7 @@
 //   npm run test:table            everything
 //   npm run test:table -- join    one scenario
 import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
 import { relay, site, wall } from './local.mjs';
 
@@ -12,21 +13,63 @@ const relays = [await relay(9001), await relay(9002)];
 const spare = await relay(9003, 'public');
 const walls = [await wall(9101), await wall(9102)];
 const via = (two) => [{ url: spare.url, login: 'public', spare: true }, ...two.map((r) => ({ url: r.url }))];
-const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+const chrome = { executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] };
+const browser = await chromium.launch(chrome);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const problems = [];
 
-async function person(name, speed = 6, ctx, two = relays) {
+async function person(name, speed = 6, ctx, two = relays, build) {
   const context = ctx || (await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true }));
   const page = await context.newPage();
   page.on('pageerror', (e) => problems.push(`${name}: ${e.message}`));
-  await page.addInitScript(([r, s]) => {
+  await page.addInitScript(([r, s, b]) => {
     window.PATTA_RELAYS = r;
     window.PATTA_SPEED = s;
-  }, [via(two), speed]);
+    if (b) window.PATTA_BUILD = b;
+  }, [via(two), speed, build]);
   page.who = name;
   return page;
 }
+// Somebody whose phone can really be locked: a browser of their own, whose pages are
+// stopped dead by the operating system and later carry on as if no time had passed.
+async function lockable(name, speed) {
+  const server = await chromium.launchServer(chrome);
+  const own = await chromium.connect(server.wsEndpoint());
+  const page = await person(name, speed, await own.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true }));
+  const hidden = (x) => page.evaluate((h) => {
+    Object.defineProperty(document, 'hidden', { value: h, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, x);
+  let pids = [];
+  page.lock = async () => {
+    await hidden(true);
+    await sleep(200);
+    const all = execSync('ps -eo pid=,ppid=,args=').toString().trim().split('\n').map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/).slice(1));
+    const under = (id) => all.filter((r) => r[1] === String(id)).flatMap((r) => [r, ...under(r[0])]);
+    pids = under(server.process().pid).filter((r) => r[2].includes('--type=renderer')).map((r) => +r[0]);
+    pids.forEach((x) => process.kill(x, 'SIGSTOP'));
+  };
+  page.unlock = async () => {
+    const seen = page.evaluate(() => { window.seen = document.body.innerText; }); // the very first thing on the screen
+    pids.forEach((x) => process.kill(x, 'SIGCONT'));
+    await seen;
+    await hidden(false);
+  };
+  page.quit = () => own.close().then(() => server.close());
+  return page;
+}
+// Everything the screen says from now on, for as long as `ms`.
+const watch = (page, ms) => page.evaluate((x) => new Promise((done) => {
+  const all = new Set([window.seen || '']);
+  const t0 = Date.now();
+  const look = () => {
+    all.add(document.body.innerText);
+    if (Date.now() - t0 < x) setTimeout(look, 30);
+    else done([...all].join('\n'));
+  };
+  look();
+}), ms);
+const screen = (width, height) => browser.newContext({ viewport: { width, height }, isMobile: true, hasTouch: true });
 async function start(page, game) {
   await page.goto('http://localhost:8080/');
   await page.fill('.field input', page.who);
@@ -45,6 +88,18 @@ const press = (page, text) => page.evaluate((x) => {
   if (b) b.click();
   return !!b;
 }, text);
+const leave = async (page) => {
+  await press(page, 'Leave');
+  await page.click('.sheet .btn.main');
+};
+// The phone dies: no goodbye, nothing more from it.
+const vanish = (page) => page.evaluate(() => {
+  const r = window.pattaRoom;
+  clearInterval(r.timer);
+  clearTimeout(r.auto);
+  r.goodbye = () => {};
+  r.relays.forEach((x) => { x.dead = true; x.shut(); clearTimeout(x.timer); });
+});
 async function until(what, test, ms = 20000) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
@@ -215,7 +270,7 @@ const scenarios = {
     await until('the blocked phone is back after a refresh', async () => { const d = await state(office); return d && d.s.phase === 'play' && (await office.evaluate(() => window.pattaRoom.linked)); });
     await playOn(all, tricks(5));
 
-    await host.evaluate(() => { const r = window.pattaRoom; clearInterval(r.timer); clearTimeout(r.auto); r.goodbye = () => {}; r.relays.forEach((x) => { x.dead = true; x.shut(); clearTimeout(x.timer); }); });
+    await vanish(host);
     const rest = [...others, office];
     const ms = await until('someone else runs the table', async () => (await Promise.all(rest.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).some(Boolean));
     console.log(`   host vanished: another phone took over in ${(ms / 1000).toFixed(1)} s`);
@@ -286,7 +341,7 @@ const scenarios = {
     await playOn(all, tricks(2));
 
     // 1. the person running the table loses signal without warning
-    await host.evaluate(() => { const r = window.pattaRoom; clearInterval(r.timer); clearTimeout(r.auto); r.goodbye = () => {}; r.relays.forEach((x) => { x.dead = true; x.shut(); clearTimeout(x.timer); }); });
+    await vanish(host);
     let ms = await until('someone else runs the table', async () => (await Promise.all(others.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).some(Boolean), 20000);
     console.log(`   host vanished: another phone took over in ${(ms / 1000).toFixed(1)} s`);
 
@@ -355,10 +410,347 @@ const scenarios = {
     await close(all);
   },
 
+  // More cousins than chairs, and names nobody planned for.
+  async crowd() {
+    const names = ['Harvin', '🔥Raj🔥', 'હાર્વિન', 'Meet', 'Meet', '<b>Dev</b>', 'Popat', 'Jay'];
+    const all = [];
+    let code;
+    for (const n of names) {
+      const p = await person(n);
+      all.push(p);
+      if (all.length === 1) code = await start(p, 'kt');
+      else { await ready(p, code); await join(p); }
+      await until(`${n} is seated`, async () => { const d = await state(all[0]); return d && d.s.seats.length === all.length; });
+    }
+    const shown = await all[0].evaluate(() => [...document.querySelectorAll('.person')].map((x) => [x.querySelector('.disc').textContent, x.querySelector('b').textContent]));
+    assert.deepEqual(shown.map((x) => x[1]), ['Harvin', '🔥Raj🔥', 'હાર્વિન', 'Meet', 'Meet 2', '<b>Dev</b>', 'Popat', 'Jay']);
+    assert.ok(shown.every(([x]) => !/[\ud800-\udbff](?![\udc00-\udfff])/.test(x)), 'no broken letters');
+    console.log(`   eight names: ${shown.map((x) => x.join(' ')).join(', ')}`);
+
+    const [ninth, tenth] = await Promise.all([person('Ninth'), person('Tenth')]);
+    for (const p of [ninth, tenth]) { await ready(p, code); await join(p); await p.waitForSelector("text=you're in line"); }
+    await sleep(6000);
+    assert.equal(await ninth.locator('.toast').count(), 0, 'told once, calmly');
+    await tenth.close();
+    await until('the tenth is out of the line', async () => (await state(all[0])).s.wait.length === 1);
+    await leave(all[3]);
+    await until('the ninth has the free seat', async () => { const d = await state(ninth); return d.s.seats.length === 8 && d.s.seats.some((s) => s.name === 'Ninth') && !d.s.wait.length; });
+    console.log('   the ninth person waited in line and got the first free seat');
+    all[3] = ninth;
+    await press(all[0], 'Deal the cards');
+    await playOn(all, handDone(all[1]));
+    assert.equal((await agree(all)).s.hand.pts.reduce((a, b) => a + b, 0), 500);
+    console.log('   and the eight of them finished a hand');
+    await Promise.all(browser.contexts().map((c) => c.close()));
+  },
+
+  // Harvin makes a table, sends the link and stays in WhatsApp, so his phone has put the
+  // page to sleep. Two cousins tap the link at the same moment.
+  async whatsapp() {
+    const host = await lockable('Harvin');
+    const code = await start(host, 'kt');
+    await until('a copy of the lobby is pinned', () => spare.pinned() === 1);
+    await host.lock();
+    const two = await Promise.all([person('Meet'), person('Raj')]);
+    await Promise.all(two.map((p) => ready(p, code)));
+    const t0 = Date.now();
+    await Promise.all(two.map(join));
+    await Promise.all(two.map((p) => until('they see the lobby', () => p.evaluate(() => {
+      if (!window.pattaRoom || !window.pattaRoom.doc) return false;
+      window.pattaRoom.patience = 4000; // the worst case: both lose patience at the same instant
+      return true;
+    }))));
+    console.log(`   the lobby was there after ${((Date.now() - t0) / 1000).toFixed(1)} s with nobody awake`);
+    await until('both have a seat', async () => (await Promise.all(two.map(state))).every((d) => d && d.s.seats.length === 3 && d.s.seats.filter((s) => ['Meet', 'Raj'].includes(s.name)).length === 2));
+    console.log(`   both seated after ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    for (const p of two) assert.ok(!(await p.textContent('body')).includes("You're off this table"));
+
+    await host.unlock();
+    const ms = await until('Harvin sees them both', async () => { const d = await state(host); return d && d.s.seats.map((s) => s.name).sort().join() === 'Harvin,Meet,Raj'; });
+    console.log(`   Harvin came back and saw them ${(ms / 1000).toFixed(1)} s later`);
+    await until('it is still his table', () => press(host, 'Add 1 bot'));
+    await until('four seated', async () => (await state(two[0])).s.seats.length === 4);
+    await until('dealt', async () => { await press(host, 'Deal the cards'); return (await state(host)).s.phase === 'play'; });
+    await until('the copy is taken down', () => spare.pinned() === 0);
+    await playOn([host, ...two], handDone(two[0]));
+    await agree([host, ...two]);
+    console.log('   and they finished a hand');
+
+    // everyone goes home
+    await press(host, 'Leave');
+    await host.click('.sheet .btn.main');
+    await close(two);
+    await host.quit();
+
+    // a table that was closed on purpose is gone, and says so
+    const solo = await person('Solo');
+    const old = await start(solo, 'kt');
+    await until('pinned', () => spare.pinned() === 1);
+    await leave(solo);
+    await until('taken down', () => spare.pinned() === 0);
+    const late = await person('Late');
+    await ready(late, old);
+    await join(late);
+    await late.waitForSelector(`text=Nobody is at table ${old}`, { timeout: 15000 });
+    console.log('   a closed table says nobody is there');
+    await close([solo, late]);
+  },
+
+  // A phone is locked for a while and its lines drop. Another one refreshes the page.
+  async unlock() {
+    const host = await person('Harvin', 1);
+    const code = await start(host, 'kt');
+    const meet = await lockable('Meet', 1);
+    const others = [meet, await person('Raj', 1), await person('Kinjal', 1)];
+    for (const p of others) { await ready(p, code); await join(p); }
+    await until('four seated', async () => (await state(host)).s.seats.length === 4);
+    await press(host, 'Deal the cards');
+    await until('dealt', async () => (await state(others[2])).s.phase === 'play');
+    const raj = others[1];
+    const seen = watch(host, 6000);
+    await raj.reload({ waitUntil: 'commit' });
+    await raj.waitForSelector('.play');
+    assert.ok(!(await watch(raj, 4000)).includes('Away'), 'after a refresh nobody looks away');
+    await seen;
+    assert.ok(!(await host.textContent('.felt')).includes('Away'), 'and the others see them back');
+    console.log('   refreshed: no false "Away" on either side');
+
+    await meet.lock();
+    await sleep(8000);
+    for (const r of relays) { await r.down(); await r.up(); }
+    await sleep(8000);
+    assert.ok((await host.textContent('.felt')).includes('Away'), 'a locked phone does show as away');
+    await meet.unlock();
+    const text = await watch(meet, 5000);
+    assert.ok(!text.includes("Can't connect"), 'no false alarm about the network');
+    assert.ok(!text.includes('Away'), 'nobody else looks away');
+    assert.ok(await meet.evaluate(() => window.pattaRoom.linked));
+    await until('the others see Meet again', async () => !(await host.textContent('.felt')).includes('Away'));
+    console.log('   locked for 16 s with the lines cut: it said "Reconnecting" and nothing scary');
+    await meet.quit();
+    await close([host, raj, others[2]]);
+  },
+
+  // The odd ways people get to a table, and two of them tapping the same button.
+  async links() {
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const p = await person('Meet');
+    await p.goto('http://localhost:8080/');
+    await p.fill('.field input', '   ');
+    await p.fill('.code', code);
+    await join(p);
+    await p.waitForSelector('text=Add your name');
+    await p.fill('.field input', 'Meet');
+    await p.fill('.code', `Kali Teeri? Join table ${code} https://harvinpatel.github.io/Portfolio/patta/#${code.toLowerCase()}`);
+    assert.equal(await p.inputValue('.code'), code);
+    await join(p);
+    await until('in from a pasted message', async () => (await state(host)).s.seats.length === 2);
+
+    const other = await person('Raj');
+    const second = await start(other, 'mk');
+    await Promise.all([p.waitForEvent('load'), p.evaluate((c) => { location.hash = c; }, second).catch(() => {})]);
+    await until('the new invite is on the screen', () => p.evaluate((c) => (document.querySelector('.code') || {}).value === c, second));
+    await join(p);
+    await until('at the second table', async () => (await state(other)).s.seats.length === 2);
+    console.log('   blank name, pasted message, second invite in the same tab');
+
+    await press(other, 'Add 2 bots');
+    await until('four', async () => (await state(other)).s.seats.length === 4);
+    await until('dealt', async () => { await press(other, 'Deal the cards'); return (await state(other)).s.phase === 'play'; });
+    await other.evaluate(() => { const r = window.pattaRoom; r.act({ type: 'start' }); r.act({ type: 'lobby' }); r.act({ type: 'again' }); });
+    await sleep(300);
+    assert.equal(await other.locator('.toast').count(), 0, 'late taps are quiet');
+    await close([host, p, other]);
+  },
+
+  // The phone is on the table with the screen lit, but nobody is playing on it.
+  async idle() {
+    const host = await person('Harvin');
+    const code = await start(host, 'kt');
+    const lazy = await person('Sleepy');
+    await ready(lazy, code);
+    await join(lazy);
+    await until('two seated', async () => (await state(host)).s.seats.length === 2);
+    await press(host, 'Add 2 bots');
+    await until('four seated', async () => (await state(host)).s.seats.length === 4);
+    await press(host, 'Deal the cards');
+    await playOn([host], async () => { const h = (await state(host)).s.hand; return h && h.turn === 1; });
+    assert.equal(await host.locator('.prompt >> text=Let a bot play for them').count(), 0, 'not straight away');
+    await host.waitForSelector('text=Let a bot play for them', { timeout: 15000 });
+    await press(host, 'Let a bot play for them');
+    await lazy.waitForSelector('text=A bot is playing for you');
+    await playOn([host], async () => { const h = (await state(host)).s.hand; return h.past.length >= 3 || h.phase === 'done'; });
+    assert.equal((await state(host)).s.seats[1].auto, 'idle', 'the bot stays until they are back');
+    await press(lazy, "I'm back");
+    await until('they have their seat back', async () => !(await state(host)).s.seats[1].auto);
+    await playOn([host, lazy], handDone(host));
+    await agree([host, lazy]);
+    console.log('   a bot covered for an idle player, who then came back and finished the hand');
+    await close([host, lazy]);
+  },
+
+  // Somebody still has last month's page open.
+  async versions() {
+    const host = await person('Old', 6, null, relays, 1);
+    let loads = 0;
+    host.on('load', () => loads++);
+    const code = await start(host, 'kt');
+    loads = 0;
+    const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n, 6, null, relays, 2)));
+    await Promise.all(others.map((p) => ready(p, code)));
+    await Promise.all(others.map(join));
+    const newRuns = async () => (await Promise.all(others.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).filter(Boolean).length === 1;
+    await until('a phone with the new version runs the table', newRuns);
+    await until('the old page has reloaded and is back in its seat', async () => { const d = await state(host); return loads === 1 && d && d.s.seats.length === 4 && (await host.evaluate(() => window.pattaRoom.linked)); });
+    await sleep(6000);
+    assert.equal(loads, 1, 'reloads once, not for ever');
+    assert.ok(await newRuns());
+    const all = [host, ...others];
+    await press(others[0], 'Deal the cards') || await press(host, 'Deal the cards');
+    await until('dealt', async () => (await state(host)).s.phase === 'play' || press(host, 'Deal the cards').then(() => false));
+    await playOn(all, handDone(host));
+    await agree(all);
+    console.log('   the newest version took over the table, the old page reloaded once, and they finished a hand');
+    await close(all);
+  },
+
+  // The bidder refreshes or drops out while choosing, and the table changes phones
+  // between the 1st and the 2nd copy of a called card.
+  async calling() {
+    const bidder = async (page, wants) => page.evaluate((w) => {
+      const box = document.querySelector('.bidding');
+      if (!box) return;
+      const [pass, bid] = box.querySelectorAll('.acts > .btn');
+      (w || pass.disabled ? bid : pass).click();
+    }, wants);
+    const wonBy = async (all, who) => {
+      const t0 = Date.now();
+      for (;;) {
+        const d = await state(who);
+        if (d.s.hand && d.s.hand.phase === 'call') return;
+        if (Date.now() - t0 > 30000) throw new Error('nobody won the bid');
+        await Promise.all(all.map((p) => bidder(p, p === who)));
+        await sleep(80);
+      }
+    };
+    const seat = async () => {
+      const host = await person('Harvin');
+      const code = await start(host, 'kt');
+      const others = await Promise.all(['Meet', 'Raj', 'Kinjal'].map((n) => person(n)));
+      for (const p of others) { await ready(p, code); await join(p); }
+      await until('four seated', async () => (await state(host)).s.seats.length === 4);
+      await press(host, 'Two decks');
+      await until('two decks', async () => (await state(host)).s.opts.decks === 2);
+      await press(host, 'Deal the cards');
+      await until('dealt', async () => (await state(others[2]))?.s.phase === 'play');
+      return [host, ...others];
+    };
+    // Trump, a card the bidder has none of, and the 2nd one played.
+    const second = (page) => page.evaluate(async () => {
+      const wait = () => new Promise((r) => setTimeout(r, 60));
+      const all = (q) => [...document.querySelectorAll(q)];
+      const mine = all('.hand .card').map((x) => x.getAttribute('aria-label'));
+      all('.suits button')[2].click();
+      for (const tab of all('.tabs button')) {
+        tab.click();
+        await wait();
+        const card = all('.ranks button').find((x) => !x.disabled && !mine.includes(x.getAttribute('aria-label')));
+        if (!card) continue;
+        card.click();
+        await wait();
+        all('.pair button')[1].click();
+        await wait();
+        return document.querySelector('.callbox .wide').click();
+      }
+    });
+    const fair = (h) => h.calls.every((f) => {
+      const down = h.past.flatMap((k) => k.p).filter(([x, c]) => c.startsWith(f) && x !== h.bid.by);
+      return h.found[f] === down[h.second.includes(f) ? 1 : 0][0];
+    });
+
+    let all = await seat();
+    await wonBy(all, all[1]);
+    await all[1].click('.suits button');
+    await all[1].reload();
+    await all[1].waitForSelector('.callbox');
+    await until('back online', () => all[1].evaluate(() => window.pattaRoom.linked));
+    await second(all[1]);
+    await until('the call is made', async () => (await state(all[0])).s.hand.phase === 'play');
+    let h = (await state(all[0])).s.hand;
+    const f = h.calls[0];
+    assert.deepEqual(h.second, [f]);
+    console.log('   refreshed while choosing: the panel came back and the call went through');
+    const out = async () => { const x = (await state(all[1])).s.hand; return [...x.past.flatMap((k) => k.p.map(([, c]) => c)), ...x.trick.plays.map((p) => p.card)].filter((c) => c.startsWith(f)).length; };
+    await playOn(all, async () => (await out()) > 0);
+    await vanish(all[0]);
+    const rest = all.slice(1);
+    await until('another phone runs the table', async () => (await Promise.all(rest.map((p) => p.evaluate(() => window.pattaRoom.hosting)))).some(Boolean));
+    await playOn(rest, async () => { await press(rest[1], 'Let a bot play for them'); return handDone(rest[0])(); });
+    h = (await agree(rest)).s.hand;
+    assert.ok(fair(h) && h.pts.reduce((a, b) => a + b, 0) === 500);
+    console.log(`   the table changed phones after the 1st ${f}: the 2nd one still made the bheru`);
+    await close(all);
+
+    all = await seat();
+    await wonBy(all, all[2]);
+    await vanish(all[2]);
+    await all[0].waitForSelector('text=Let a bot play for them', { timeout: 20000 });
+    await press(all[0], 'Let a bot play for them');
+    await until('a bot made the call', async () => (await state(all[0])).s.hand.phase === 'play');
+    const left = [all[0], all[1], all[3]];
+    await playOn(left, handDone(all[0]));
+    assert.ok(fair((await agree(left)).s.hand));
+    console.log('   dropped out while choosing: a bot chose, and the hand finished');
+    await close(all);
+  },
+
+  // Real taps on small screens. The other scenarios press buttons from inside the page,
+  // which works even when something is lying on top of them. A finger doesn't.
+  async taps() {
+    for (const [size, game, seats, set] of [
+      [[375, 548], 'kt', 8, { decks: 2 }],
+      [[360, 520], 'kt', 4, {}],
+      [[360, 520], 'mk', 8, { decks: 2 }],
+      [[740, 320], 'kt', 8, { decks: 2 }],
+      [[740, 320], 'mk', 4, { sir: 'bandh' }],
+    ]) {
+      const p = await person('Harvin', 14, await screen(...size));
+      const tap = (q, at) => p.locator(q).first().tap({ timeout: 4000, position: at });
+      await start(p, game);
+      await tap('.deal .btn'); // three bots
+      for (let n = 4; n < seats; n++) { await until('a free button', () => press(p, 'Add a bot')); await sleep(60); }
+      await p.evaluate((x) => window.pattaRoom.act({ type: 'opts', set: x }), set);
+      await tap('.deal .btn.main');
+      const t0 = Date.now();
+      while (!(await handDone(p)())) {
+        if (Date.now() - t0 > 60000) throw new Error('the hand never finished');
+        const next = await p.evaluate(() => {
+          const $ = (q) => document.querySelector(q);
+          if ($('.callbox')) {
+            if (!$('.suits .on')) return ['.suits button:nth-child(4)'];
+            if (!$('.callbox .wide').disabled) return $('.pair button:last-child:not(.on)') ? ['.pair button:last-child:not(.on)'] : ['.callbox .wide'];
+            return ['.ranks button:not(:disabled):not(.on) >> nth=-1'];
+          }
+          if ($('.bidding')) return ['.bidding .acts > .btn:last-child'];
+          if ($('.prompt .btn')) return ['.prompt .btn'];
+          const card = $('.hand .live');
+          return card && [`.hand [aria-label="${card.getAttribute('aria-label')}"]`, { x: 9, y: 14 }]; // the corner that shows
+        });
+        if (next) await tap(...next);
+        await sleep(40);
+      }
+      await p.locator('.result .btn.main').first().tap({ timeout: 4000 });
+      await until('the next hand', async () => (await state(p)).s.hand.no === 2);
+      console.log(`   ${size.join(' by ')}: ${seats} players, ${game === 'kt' ? 'Kali Teeri' : 'Mindi Kot'}, a full hand and on to the next`);
+      await close([p]);
+    }
+  },
+
   // Both practice hands, start to finish, doing what the coach says.
   async practice() {
-    for (const [n, name] of [[1, 'Kali Teeri'], [2, 'Mindi Kot']]) {
-      const p = await person('Learner');
+    for (const [n, name, size] of [[1, 'Kali Teeri'], [2, 'Mindi Kot'], [1, 'Kali Teeri on a small phone', [375, 548]], [2, 'Mindi Kot sideways', [740, 320]]]) {
+      const p = await person('Learner', 6, size && (await screen(...size)));
       await p.goto('http://localhost:8080/');
       await p.click(`.game:nth-child(${n}) .btn:nth-child(2)`);
       await p.waitForSelector('.coach');
@@ -493,7 +885,7 @@ const scenarios = {
     const wrong = await person('Wrong');
     await ready(wrong, code === 'BBBB' ? 'CCCC' : 'BBBB');
     await join(wrong);
-    await wrong.waitForSelector('text=No table open at', { timeout: 15000 });
+    await wrong.waitForSelector('text=Nobody is at table', { timeout: 15000 });
     console.log('   wrong code says so');
     await close([host, p, wrong]);
   },

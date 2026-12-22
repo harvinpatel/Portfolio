@@ -30,7 +30,7 @@ Kali Teeri and Mindi Kot online. One person starts a table, sends the link or th
 
 There is no server. GitHub Pages only hands out the files.
 
-Every device connects to two free public message relays (HiveMQ and EMQX) and sends everything to both, scrambled with the table code. A third relay (shiftr.io) sits on the port every website uses. It stays silent until somebody at the table can't reach the other two, for example on office Wi-Fi. One device at a time runs the table: it checks each move, applies it, and sends the whole table back out. The others resend a move until they see it confirmed. If the device running the table goes quiet, the next player's device takes over within about ten seconds, from the same state everyone already has.
+Every device connects to two free public message relays (HiveMQ and EMQX) and sends everything to both, scrambled with the table code. A third relay (shiftr.io) sits on the port every website uses. It stays silent until somebody at the table can't reach the other two, for example on office Wi-Fi. It also keeps a scrambled copy of the lobby until the cards are dealt, so a cousin can get in while everyone else is still in WhatsApp sending the link. One device at a time runs the table: it checks each move, applies it, and sends the whole table back out. The others resend a move until they see it confirmed. If the device running the table goes quiet, the next player's device takes over within about ten seconds, from the same state everyone already has. Between hands, the device with the newest version of the game takes over, and older pages reload themselves in the lobby.
 
 Two things to know:
 

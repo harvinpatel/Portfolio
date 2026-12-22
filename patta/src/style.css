@@ -797,6 +797,9 @@ p .link {
   overflow: visible;
   white-space: normal;
 }
+.between .calls b {
+  font-weight: inherit;
+}
 .between .chip {
   margin-left: 2px;
   font-size: 14px;
@@ -952,6 +955,8 @@ p .link {
 /* ---------- your side of the table ---------- */
 
 .mine {
+  position: relative;
+  z-index: 2; /* whatever happens to the seats, the buttons can be tapped */
   flex: none;
   padding: 0 8px calc(10px + env(safe-area-inset-bottom));
 }
@@ -1054,7 +1059,7 @@ p .link {
   bottom: 0;
   z-index: 8;
   width: min(100%, 460px);
-  max-height: calc(100% + 80px); /* may cover the counter on short screens */
+  max-height: 100%;
   padding: 14px 16px 16px;
   border-radius: 16px;
   background: var(--neel-deep);
@@ -1063,10 +1068,23 @@ p .link {
   flex-direction: column;
   gap: 12px;
 }
-.pickers {
+.callbox.tall {
+  top: calc(-1 * var(--over));
+  max-height: none;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.choices {
+  flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+}
+.choices,
+.pickers {
   display: grid;
+  align-content: start;
   gap: 12px;
 }
 .callbox .btn {
@@ -1148,9 +1166,6 @@ p .link {
   color: var(--ink);
 }
 
-.which {
-  flex: none;
-}
 .pairs {
   display: flex;
   flex-wrap: wrap;
@@ -1200,6 +1215,7 @@ p .link {
   .callbox .btn {
     min-height: 46px;
   }
+  .choices,
   .pickers {
     gap: 9px;
   }
@@ -1459,6 +1475,31 @@ form.auto {
 .practice .counter {
   padding-top: 7px;
 }
+@media (max-height: 600px) and (orientation: portrait) {
+  .practice .mine {
+    background: var(--neel);
+  }
+  .practice .callbox .hint,
+  .coach b {
+    display: none;
+  }
+  .coach {
+    padding-bottom: 8px;
+  }
+  .coach header {
+    float: right;
+  }
+  .coach .quiet {
+    min-height: 36px;
+    padding-top: 6px;
+    padding-bottom: 4px;
+  }
+  .coach p {
+    padding-top: 6px;
+    font-size: 16px;
+    line-height: 1.32;
+  }
+}
 
 @media (min-width: 560px) {
   .seat {
@@ -1492,6 +1533,32 @@ form.auto {
   }
   .prompt {
     min-height: 66px;
+  }
+}
+@media (max-width: 389px) {
+  .side .made span {
+    display: none;
+  }
+}
+/* small phones: the seats need the room, and they already show who the bheru are */
+@media (max-width: 350px), (max-height: 600px) and (orientation: portrait) {
+  .between .calls b,
+  .between small {
+    display: none;
+  }
+}
+@media (max-width: 350px) {
+  .counter {
+    gap: 6px;
+  }
+  .side strong {
+    font-size: 22px;
+  }
+  .side > span {
+    letter-spacing: -0.02em;
+  }
+  .between strong {
+    font-size: 15px;
   }
 }
 /* a phone on its side: the table on the left, your cards on the right */
@@ -1562,13 +1629,13 @@ form.auto {
     width: 64px;
   }
   .callbox {
-    max-height: calc(100% + 44px);
     padding: 8px 14px 10px;
     gap: 8px;
   }
   .callbox .hint {
     display: none;
   }
+  .choices,
   .pickers {
     gap: 8px;
   }
@@ -1607,9 +1674,14 @@ form.auto {
     grid-template-rows: auto auto 1fr;
     column-gap: 16px;
   }
+  .shell:not(.practice) .calling .choices {
+    display: contents;
+  }
   .shell:not(.practice) .calling .pickers {
     grid-row: 1 / -1;
     align-content: start;
+    min-height: 0;
+    overflow: auto;
   }
   .shell:not(.practice) .calling .which,
   .shell:not(.practice) .calling .callbox > .btn {
@@ -1662,6 +1734,7 @@ form.auto {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
   .seat.turn .disc,
   .hand .hint {

@@ -17,6 +17,7 @@ await build({
   jsxImportSource: 'preact',
   external: ['fonts/*'],
   legalComments: 'none',
+  define: { __BUILD__: String(Math.floor(Date.now() / 60000)) }, // newer builds have a higher number
 });
 
 // A short fingerprint on each file, so phones never mix an old and a new version.

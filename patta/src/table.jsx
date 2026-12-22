@@ -1,6 +1,6 @@
 // The card table: points counter, seats, ring, trick, your hand, and whatever
 // you have to decide next.
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { SUITS, SUIT_NAME, face, points, rankLabel, suit } from './cards.js';
 import {
   bidSide,
@@ -24,7 +24,7 @@ import {
   wantsSecond,
   wonTricks,
 } from './engine.js';
-import { Card, Chip, PointsRing, Suit, TricksRing, cardName, play as sound, useSize } from './parts.jsx';
+import { Card, Chip, PointsRing, Suit, TricksRing, cardName, initial, play as sound, useSize } from './parts.jsx';
 import { Result } from './results.jsx';
 
 const clamp = (lo, x, hi) => Math.max(lo, Math.min(x, hi));
@@ -35,7 +35,7 @@ function plan(W, H, n) {
   const small = W < 560;
   const sw = small ? 72 : 100;
   const sh = small ? 72 : 90;
-  const R = clamp(56, Math.min(W / 2 - sw - 6, (H - sh - 32) / 2), 205);
+  const R = clamp(44, Math.min(W / 2 - sw - 6, (H - sh - 32) / 2), 205);
   const cx = W / 2;
   const cy = Math.max(sh + 14 + R, (H + sh) / 2 - 2);
   const rx = Math.min(W / 2 - sw / 2 - 2, R + sw / 2 + 34);
@@ -90,7 +90,7 @@ export function Table({ room, say, hint }) {
 
   const [pick, setPick] = useState(null);
   const mine = seat >= 0 ? h.hands[seat] : [];
-  const myTurn = seat >= 0 && h.turn === seat;
+  const myTurn = seat >= 0 && h.turn === seat && t.seats[seat].auto !== 'idle';
   const choosing = myTurn && (h.phase === 'play' || h.phase === 'hide');
   const can = h.phase === 'hide' ? mine : legal(t, seat);
   const busy = !!room.pending;
@@ -143,7 +143,7 @@ export function Table({ room, say, hint }) {
       ) : (
         <div class="mine">
           <Prompt {...{ t, seat, room, pick, put, busy, choosing }} />
-          <Hand {...{ t, cards: mine, can, choosing, pick, tap, hint }} />
+          <Hand {...{ t, cards: mine, can, choosing, pick, tap, hint, room }} />
         </div>
       )}
       {h.phase === 'done' && <Result {...{ t, seat, room, busy }} />}
@@ -160,7 +160,14 @@ const Side = ({ name, inHand, unit, target, more, made, tone }) => (
       {inHand} <em>{unit}</em>
     </strong>
     <small class={made ? 'made' : ''}>
-      {made ? `Target ${target} made` : `Target ${target}`}
+      {made ? (
+        <>
+          <span>Target </span>
+          {target} made
+        </>
+      ) : (
+        `Target ${target}`
+      )}
       {more}
     </small>
   </div>
@@ -242,7 +249,7 @@ function Counter({ t, seat }) {
           <Suit s={h.trump} /> {SUIT_NAME[h.trump]}
         </strong>
         <span class="calls">
-          Bheru{' '}
+          <b>Bheru </b>
           {h.calls.map((c) => (
             <Chip key={c} c={c} nth={h.found[c] === undefined && (playedOwn(h, c) ? 'other' : nth(t, c, h.second))} cls={h.found[c] !== undefined ? 'found' : ''} />
           ))}
@@ -372,11 +379,12 @@ function Seat({ t, i, room, at, seat }) {
   if (h.phase === 'bid') note = h.bid.says[i] === 'pass' ? 'Passed' : h.bid.says[i] || '';
   else if (t.game === 'kt' && h.trump) note = `${h.pts[i]} pts`;
   else if (t.game === 'mk') note = `${h.tricks[i]} ${h.tricks[i] === 1 ? 'trick' : 'tricks'}`;
-  if (away) note = s.auto ? 'Bot playing' : 'Away';
+  if (s.auto) note = 'Bot playing';
+  else if (away) note = 'Away';
   return (
     <div class={`seat ${tone} ${turn ? 'turn' : ''} ${away ? 'away' : ''}`} style={{ left: at.x, top: at.y }}>
       <div class="disc">
-        {s.name.slice(0, 1).toUpperCase()}
+        {initial(s.name)}
         {h.dealer === i && (
           <i title="Dealer" aria-label="Dealer">
             D
@@ -418,6 +426,11 @@ function Flash({ t, seat }) {
         The 1st <Chip c={show.card} /> is out. Whoever plays the 2nd is {bidder} bheru.
       </>
     ),
+    again: () => (
+      <>
+        <Chip c={show.card} /> is {you ? 'you' : who} too, so {bidder} side has one bheru fewer.
+      </>
+    ),
     own: () => (
       <>
         {who} had that <Chip c={show.card} />. {you ? 'Your' : 'The'} bheru has the other one.
@@ -449,16 +462,17 @@ function Flash({ t, seat }) {
 
 // ---------- your hand ----------
 
-function Hand({ t, cards, can, choosing, pick, tap, hint }) {
+function Hand({ t, cards, can, choosing, pick, tap, hint, room }) {
   const box = useRef();
   const { w } = useSize(box);
   const W = w || 360;
   const m = cards.length;
   const phone = W < 640;
-  const sideways = matchMedia('(max-height: 480px) and (orientation: landscape)').matches; // no height to spare
-  const cw = sideways ? 54 : W < 480 ? (m > 18 ? 56 : 60) : W < 760 ? 70 : m > 14 ? 74 : 82;
+  // No height to spare on a phone on its side, or on a small one with the practice coach on it.
+  const low = matchMedia(room.practice ? '(max-height: 600px)' : '(max-height: 480px) and (orientation: landscape)').matches;
+  const cw = low ? 54 : W < 480 ? (m > 18 ? 56 : 60) : W < 760 ? 70 : m > 14 ? 74 : 82;
   const ch = cw * 1.42;
-  const rows = sideways ? (m <= 13 ? 1 : 2) : phone ? (m <= 7 ? 1 : m <= 16 ? 2 : 3) : m > 14 ? 2 : 1;
+  const rows = low ? (m <= 13 ? 1 : 2) : phone ? (m <= 7 ? 1 : m <= 16 ? 2 : 3) : m > 14 ? 2 : 1;
   const per = Math.ceil(m / rows);
   const lift = 14;
   const gap = ch * (rows === 3 ? 0.58 : 0.64);
@@ -493,9 +507,23 @@ function Hand({ t, cards, can, choosing, pick, tap, hint }) {
 
 // ---------- what happens next ----------
 
+// True once the same person has been on turn for a while.
+function useSlow(t) {
+  const h = t.hand;
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    const x = setTimeout(() => setSlow(true), SLOW / (window.PATTA_SPEED || 1));
+    return () => clearTimeout(x);
+  }, [h.no, h.phase, h.turn, h.past.length, h.bid && h.bid.amt]);
+  return slow;
+}
+const SLOW = 45000;
+
 function Prompt({ t, seat, room, pick, put, busy, choosing }) {
   const h = t.hand;
   const s = t.seats[h.turn];
+  const slow = useSlow(t);
   const stats = [];
   if (t.game === 'kt' && h.trump) {
     const bidder = t.seats[h.bid.by].name;
@@ -530,6 +558,19 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
         <p>
           <strong>Reconnecting</strong> Your cards are safe. The table picks up where it left off.
         </p>
+      </div>
+    );
+  if (t.seats[seat].auto === 'idle')
+    return (
+      <div class="prompt">
+        <p>
+          <strong>A bot is playing for you</strong> You were away for a while.
+        </p>
+        <div class="acts">
+          <button type="button" class="btn main" disabled={busy} onClick={() => room.act({ type: 'join', name: room.name })}>
+            I'm back
+          </button>
+        </div>
       </div>
     );
   if (h.phase === 'bid' && h.turn === seat) return <BidBox key={h.no + '-' + h.bid.amt} t={t} room={room} busy={busy} />;
@@ -582,7 +623,8 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
   }
   if (!s) return <div class="prompt" />;
 
-  const away = !s.bot && !s.auto && !room.online(s.id);
+  const human = !s.bot && !s.auto;
+  const away = human && !room.online(s.id);
   const doing = { bid: 'is bidding', call: 'is picking the trump and a bheru', hide: 'is hiding the trump card', play: 'to play' }[h.phase];
   return (
     <div class="prompt">
@@ -592,9 +634,9 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
         </strong>{' '}
         {away ? 'They keep their seat and can come back any time.' : aside}
       </p>
-      {away && (
+      {(away || (slow && human && !room.practice)) && (
         <div class="acts">
-          <button type="button" class="btn" disabled={busy} onClick={() => room.act({ type: 'auto', seat: h.turn, on: true })}>
+          <button type="button" class="btn" disabled={busy} onClick={() => room.act({ type: 'auto', seat: h.turn, on: true, idle: !away })}>
             Let a bot play for them
           </button>
         </div>
@@ -681,8 +723,20 @@ function CallBox({ t, seat, room, busy }) {
   const count = (list, f) => list.filter((c) => face(c) === f).length;
   const left = want - calls.length;
   const twins = decksFor(t.seats.length, t.opts) > 1;
+  // On a short screen this covers the score strip too, all of it. If that still isn't
+  // enough the choices scroll, and the last one comes into view when it's time for it.
+  const choices = useRef(null);
+  const [over, setOver] = useState(0);
+  useLayoutEffect(() => {
+    const x = choices.current;
+    if (!over && x.scrollHeight > x.clientHeight + 1) setOver(x.closest('.play').querySelector('.counter').offsetHeight);
+  });
+  useEffect(() => {
+    if (twins && !left) choices.current.scrollTop = choices.current.scrollHeight;
+  }, [left]);
   return (
-    <div class={`callbox ${twins ? 'twins' : ''}`}>
+    <div class={`callbox ${twins ? 'twins' : ''} ${over ? 'tall' : ''}`} style={{ '--over': `${over}px` }}>
+      <div class="choices" ref={choices}>
       <div class="pickers">
       <div>
         <h3>You won the bid at {t.hand.bid.amt}. Pick the trump.</h3>
@@ -746,6 +800,7 @@ function CallBox({ t, seat, room, busy }) {
           </div>
         </div>
       )}
+      </div>
       <button type="button" class="btn main wide" disabled={busy || !trump || left > 0} onClick={() => room.act({ type: 'call', trump, cards: calls, second })}>
         {!trump ? (
           'Pick a trump'
@@ -771,7 +826,7 @@ function Watching({ t, room }) {
       <div class="prompt">
         <p>
           <strong>You're watching</strong>{' '}
-          {free.length ? 'Take over a seat to play this hand, or wait for the lobby.' : "You'll get a seat when the table goes back to the lobby."}
+          {free.length ? 'Take over a seat to play this hand, or wait for the lobby.' : 'You get a seat when someone leaves.'}
         </p>
         <div class="acts">
           {free.map(({ s, i }) => (

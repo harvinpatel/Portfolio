@@ -12,6 +12,14 @@
 //
 // Which table is newest is decided by [born, epoch, version]. The epoch goes up
 // each time a different device takes over.
+//
+// The first minutes are special: whoever made the table is off in WhatsApp sending
+// the link, and their phone has put this page to sleep. So while people gather, a
+// copy of the table stays pinned on the spare relay. A cousin who finds nobody awake
+// opens the table from that copy.
+//
+// Phones keep old pages open for weeks. So every device says which build it has,
+// the newest one runs the table, and older ones reload themselves in the lobby.
 
 import { apply } from './engine.js';
 import { autoStep } from './bots.js';
@@ -29,10 +37,12 @@ const RELAYS = [
 const BEAT = 2500; // how often each device says it is here
 const GONE = 9000; // not heard for this long: shown as away
 const TAKEOVER = 8000; // host not heard for this long: next device takes over
+const KNOCK = 4000; // nobody answers a newcomer for this long: they open the table
 const KEEP = 12 * 3600e3; // how long a table can be picked up again
 const DEAD = 9000; // a relay that owes an answer for this long is dropped
 const STUCK = 4000; // and after this long it stops counting as working
 const SPARE = 20000; // keep using the spare this long after someone needed it
+const BUILD = window.PATTA_BUILD || __BUILD__; // goes up with every build (see build.mjs)
 
 // ---------- small tools ----------
 
@@ -42,7 +52,8 @@ export const randomId = (n = 10) =>
   Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b & 31]).join('');
 export const newCode = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => 'BCDFGHJKLMNPQRSTVWXZ'[b % 20]).join('');
-export const cleanCode = (s) => String(s || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+// Takes a typed code, or a whole invite link pasted in.
+export const cleanCode = (s) => String(s || '').split('#').pop().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
 
 export const store = {
   get(key, or = null) {
@@ -62,6 +73,17 @@ export const store = {
     }
   },
 };
+
+// Once per build: if the new one isn't out everywhere yet, this page just carries on.
+function reloadFor(build) {
+  try {
+    if (sessionStorage.getItem('patta:build') === String(build)) return;
+    sessionStorage.setItem('patta:build', String(build));
+  } catch {
+    return;
+  }
+  location.reload();
+}
 
 export function savedTable(code) {
   const d = store.get('table:' + code);
@@ -156,9 +178,11 @@ class Relay {
     const wait = Math.min(most, 300 * 2 ** this.tries) * (0.7 + Math.random() * 0.6);
     this.timer = setTimeout(() => this.open(), wait);
   }
-  // Called when the screen comes back or the network changes.
+  // Called when the screen comes back or the network changes. Several of those
+  // arrive together, so a line that is only just being opened is left alone.
   kick() {
-    if (this.ready && Date.now() - this.heardAt < 5000) return;
+    const now = Date.now();
+    if (this.ready ? now - this.heardAt < 5000 : this.ws && now - this.openedAt < 2000) return;
     this.tries = 0;
     this.open();
   }
@@ -180,8 +204,9 @@ class Relay {
       if (!this.owedAt) this.owedAt = Date.now();
     }
   }
-  send(payload) {
-    if (this.ready) this.raw(packet(0x30, bytes(str(this.topic), payload)));
+  // With `pin` the relay keeps it, and shows it to everyone who comes along later.
+  send(payload, pin) {
+    if (this.ready) this.raw(packet(pin ? 0x31 : 0x30, bytes(str(this.topic), payload)));
   }
   // A web socket message can hold part of a packet or several of them.
   read(chunk) {
@@ -235,15 +260,20 @@ export class Room {
     this.code = code;
     this.me = me;
     this.name = name;
-    this.onChange = onChange;
+    // Remembers what was last drawn, so tick() can tell when the screen is behind.
+    this.onChange = () => {
+      this.drawn = this.look();
+      onChange();
+    };
     this.onReject = onReject;
-    this.people = new Map(); // id: { at, see }
+    this.people = new Map(); // id: { at, see, build, left }
     this.heard = new Set();
     this.relays = [];
     this.pending = null;
     this.hold = 0;
     this.echoAt = this.linkedAt = this.saidAt = this.askedAt = this.joinAt = this.spareAt = 0;
-    this.openedAt = this.tickAt = this.hostAt = Date.now();
+    this.awakeAt = this.tickAt = this.hostAt = Date.now();
+    this.patience = KNOCK + Math.random() * 2500; // so two newcomers don't open it at once
     this.doc = null;
     if (table) {
       const s = apply(table, { id: me, boss: true }, { type: 'join', name });
@@ -302,12 +332,18 @@ export class Room {
   }
   // This network won't let the game through at all.
   get blocked() {
-    return !this.linked && Date.now() - Math.max(this.openedAt, this.echoAt) > 12000;
+    return !this.linked && Date.now() - Math.max(this.awakeAt, this.echoAt) > 12000;
   }
+  // Silence only counts while we were listening. Right after walking in or waking
+  // up we haven't heard from anyone yet, and that doesn't make them away.
   online(id) {
     if (id === this.me) return this.linked;
-    const p = this.people.get(id);
-    return !!p && Date.now() - p.at < GONE;
+    const p = this.people.get(id) || { at: 0 };
+    return !p.left && Date.now() - Math.max(p.at, this.linkedAt, this.awakeAt) < GONE;
+  }
+  look() {
+    const s = this.table;
+    return [this.linked, this.missing, this.blocked, this.hosting, s && s.seats.map((x) => x.bot || this.online(x.id)).join()].join('|');
   }
   isBoss(id) {
     return !!this.doc && (this.doc.owner === id || this.doc.host === id);
@@ -361,6 +397,7 @@ export class Room {
     this.doc = { ...d, ...more, v: d.v + 1, at: Date.now(), s };
     this.save();
     this.share();
+    if (s.phase === 'lobby' || d.s.phase === 'lobby') this.pin();
     this.schedule();
     this.onChange();
   }
@@ -368,6 +405,14 @@ export class Room {
     clearTimeout(this.sharing);
     this.sharing = null;
     this.say('st', { d: this.doc });
+  }
+  // Pin the lobby to the spare relay, or take it down once the cards are dealt.
+  async pin() {
+    if (!this.hosting || !this.key) return;
+    const d = this.doc;
+    const note = d.s.phase === 'lobby' ? await this.seal({ k: 'st', p: this.me, note: 1, d }) : [];
+    if (this.doc !== d) return; // a newer one is on its way
+    for (const r of this.relays) if (r.spare) r.send(note, true);
   }
   // Someone is behind. Send them the table, but not once per request.
   offer() {
@@ -425,9 +470,32 @@ export class Room {
     if (!d || !this.linked || now < this.hold || now - this.linkedAt < 3500) return;
     if (d.host === this.me) return;
     const quiet = now - Math.max(this.hostAt, this.linkedAt);
-    const place = this.heirs(now).indexOf(this.me);
-    if (place < 0 || quiet < TAKEOVER + place * 2500) return;
-    this.commit(d.s, { e: d.e + 1, host: this.me });
+    const heirs = this.heirs(now);
+    const place = heirs.indexOf(this.me);
+    if (place >= 0) {
+      if (quiet > TAKEOVER + place * 2500) this.commit(d.s, { e: d.e + 1, host: this.me });
+    } else if (!heirs.length && d.s.phase === 'lobby' && quiet > this.patience) {
+      // We aren't at this table yet and nobody at it is awake. The epoch stays the
+      // same, so if they did carry on without us, their table is the one that counts.
+      this.commit(d.s, { host: this.me });
+    }
+  }
+
+  // Only between hands, so nobody's card gets lost in the move.
+  keepUp(now) {
+    const s = this.table;
+    if (!s || !this.linked || document.hidden || now < this.hold || now - this.linkedAt < 1500) return;
+    if (s.phase === 'play' && s.hand.phase !== 'done') return;
+    const here = this.heirs(now).map((id) => ({ id, build: id === this.me ? BUILD : this.people.get(id).build }));
+    const newest = Math.max(...here.map((x) => x.build), BUILD);
+    if (newest > BUILD) {
+      if (s.phase === 'lobby') reloadFor(newest);
+      return;
+    }
+    const host = this.people.get(this.doc.host);
+    if (this.doc.host === this.me || !host || host.left || host.build >= BUILD) return;
+    const first = here.find((x) => x.build === BUILD);
+    if (first && first.id === this.me) this.commit(s, { e: this.doc.e + 1, host: this.me });
   }
 
   // ---------- messages ----------
@@ -440,7 +508,10 @@ export class Room {
     if (this.closed) return;
     this.relays = (window.PATTA_RELAYS || RELAYS).map((where) => {
       const r = new Relay(where, 'patta/1/' + id.join(''), (b) => this.hear(b));
-      r.onReady = () => (!r.spare || this.useSpare) && this.say('hi');
+      r.onReady = () => {
+        if (!r.spare || this.useSpare) this.say('hi');
+        if (r.spare) this.pin();
+      };
       r.calm = () => this.relays.some((x) => x !== r && x.ready);
       return r;
     });
@@ -463,7 +534,8 @@ export class Room {
     if (!this.key || this.closed) return;
     this.saidAt = Date.now();
     const at = this.doc ? stamp(this.doc) : null;
-    this.send(await this.seal({ k, p: this.me, see: document.hidden ? 0 : 1, spare: this.cutOff ? 1 : 0, at, ...more }));
+    const how = { see: document.hidden ? 0 : 1, spare: this.cutOff ? 1 : 0, build: BUILD };
+    this.send(await this.seal({ k, p: this.me, ...how, at, ...more }));
   }
   async hear(b) {
     const tag = b.subarray(0, 12).join();
@@ -487,12 +559,19 @@ export class Room {
       this.echoAt = now;
       return;
     }
+    if (m.note) {
+      // Pinned there earlier, so it says nothing about who is awake now.
+      if (!this.doc && now - m.d.at < KEEP) this.adopt(m.d);
+      return;
+    }
     if (m.k === 'bye') {
-      this.people.delete(m.p);
+      this.people.set(m.p, { at: 0, left: true });
       if (this.doc && this.doc.host === m.p) this.hostAt = now - TAKEOVER;
+      // Someone queueing for a seat gave up, so don't save them one.
+      if (this.hosting && this.table.wait.some((w) => w.id === m.p)) this.commit(apply(this.table, { id: m.p }, { type: 'leave' }));
       return this.onChange();
     }
-    this.people.set(m.p, { at: now, see: !!m.see });
+    this.people.set(m.p, { at: now, see: !!m.see, build: m.build || 0 });
     if (m.spare) this.spareAt = now; // they can only hear us on the spare
     if (m.k === 'st') {
       const was = this.doc;
@@ -526,6 +605,8 @@ export class Room {
     const was = this.doc;
     this.doc = d;
     if (!was || was.host !== d.host) this.hostAt = Date.now();
+    // Two of us opened the table at once and theirs won. We may have no seat there yet.
+    if (was && was.host === this.me && was.e === d.e && d.host !== this.me) this.satAt = this.joinAt = 0;
     if (d.host === this.me) this.hold = 0;
     if (this.pending && d.acks[this.me] === this.pending.a) this.pending = null;
     clearTimeout(this.sharing);
@@ -541,26 +622,16 @@ export class Room {
   tick() {
     const now = Date.now();
     if (now - this.tickAt > 5000) this.wake(); // timers stopped: the device was asleep
-    this.tickAt = now;
+    else this.tickAt = now;
     for (const r of this.relays) r.check(now);
     if (now - this.saidAt > BEAT) this.say(!this.doc ? 'hi' : this.hosting ? 'hb' : 'p');
     this.resend(now);
     this.takeOver(now);
+    this.keepUp(now);
     if (this.hosting && document.hidden) this.handOver();
     if (this.hosting && !this.auto) this.schedule();
     this.sitDown(now);
-    const s = this.table;
-    const view = [
-      this.linked,
-      this.missing,
-      this.blocked,
-      this.hosting,
-      s && s.seats.map((x) => x.bot || this.online(x.id)).join(),
-    ].join('|');
-    if (view !== this.view) {
-      this.view = view;
-      this.onChange();
-    }
+    if (this.look() !== this.drawn) this.onChange();
   }
   // Take a chair on arrival, and take it back from the bot on return.
   sitDown(now) {
@@ -570,7 +641,7 @@ export class Room {
     if (mine || s.wait.some((w) => w.id === this.me)) {
       this.satAt = this.doc.born;
       this.removed = false;
-      if (!mine || !mine.auto || document.hidden) return;
+      if (!mine || !mine.auto || mine.auto === 'idle' || document.hidden) return;
     } else if (this.satAt === this.doc.born) {
       if (!this.removed) {
         this.removed = true;
@@ -588,7 +659,12 @@ export class Room {
   wake() {
     if (this.closed) return;
     const now = Date.now();
-    if (now - this.tickAt > 3000 && this.doc && this.doc.host === this.me && !this.alone) this.hold = now + 1500;
+    if (now - this.tickAt > 3000) {
+      this.awakeAt = now;
+      const busy = !this.alone || this.table.phase === 'lobby'; // others may have come in meanwhile
+      if (this.doc && this.doc.host === this.me && busy) this.hold = now + 1500;
+    }
+    this.tickAt = now;
     for (const r of this.relays) r.kick();
     this.say('hi');
     this.onChange();
@@ -618,7 +694,7 @@ export class Room {
         const owner = d.owner === this.me ? next : d.owner;
         this.doc = { ...d, e: d.e + 1, v: d.v + 1, host: next, owner, s };
         await this.say('st', { d: this.doc });
-      }
+      } else for (const r of this.relays) if (r.spare) r.send([], true); // nobody left: take the copy down
     } else if (d) await this.say('do', { a: randomId(), x: { type: 'leave' } });
     this.goodbye();
     this.close();

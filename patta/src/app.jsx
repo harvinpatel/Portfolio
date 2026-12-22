@@ -3,7 +3,7 @@ import { render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { GAMES, MAX_SEATS, canDeal, decksFor, deckOf, matesFor, maxMates, newTable, tensToWin } from './engine.js';
 import { Room, cleanCode, newCode, savedTable, store, whoAmI } from './net.js';
-import { Card, PointsRing, Sheet, soundOn } from './parts.jsx';
+import { Card, PointsRing, Sheet, initial, soundOn } from './parts.jsx';
 import { keep, sendWaiting } from './records.js';
 import { GameOver, PastGames, Scores } from './results.jsx';
 import { Table } from './table.jsx';
@@ -57,8 +57,7 @@ function App() {
         if (r.table && r.table.match) keep(r.table);
         redraw((x) => x + 1);
       },
-      // Two people tapping "deal" together is fine: the second tap just does nothing.
-      onReject: (why) => why !== 'This hand is still going' && say(why),
+      onReject: say,
     });
     live.current = r;
     setRoom(r);
@@ -80,6 +79,11 @@ function App() {
       if (code.length === 4 && tab.get() === code && who) enter(id, code, who); // the page was refreshed
     });
     sendWaiting(); // points from a game that was closed before it could be emailed
+    // Another invite opened in this same tab. The seat at the old table stays theirs.
+    addEventListener('hashchange', () => {
+      const code = cleanCode(location.hash);
+      if (code.length === 4 && !(live.current && live.current.code === code)) location.reload();
+    });
   }, []);
 
   useWakeLock(!!room);
@@ -107,7 +111,7 @@ function App() {
         onBack={exit}
       />
     );
-  else if (room.missing) screen = <Notice title={`No table open at ${room.code}`} text="Check the code, or ask for the link again. Someone needs to have the table open for you to join." onBack={exit} />;
+  else if (room.missing) screen = <Notice title={`Nobody is at table ${room.code}`} text="Check the code. If it's right, ask one of the players to open the game page again. You'll get in by yourself as soon as they do." onBack={exit} />;
   else if (room.blocked && !room.alone)
     screen = <Notice title="Can't connect from here" text="Some office, school and hotel Wi-Fi blocks the game. Try mobile data. This page keeps trying." onBack={exit} />;
   else if (!room.table) screen = <Notice title={`Finding table ${room.code}`} text="This takes a few seconds." onBack={exit} />;
@@ -248,7 +252,6 @@ function Home({ me, name, setName, enter, say, setView }) {
               autocomplete="off"
               autocorrect="off"
               spellcheck={false}
-              maxLength={6}
               onInput={(e) => {
                 e.target.value = cleanCode(e.target.value);
                 setCode(e.target.value);
@@ -462,12 +465,12 @@ function Lobby({ room, invite, setOpen }) {
           {t.seats.map((s, i) => (
             <li key={s.id} class={`${teams ? (i % 2 ? 'majith' : 'haldi') : ''} ${from === i ? 'moving' : ''}`}>
               <button type="button" class="person" disabled={!boss} aria-label={boss ? `Move ${s.name}` : s.name} onClick={() => tapSeat(i)}>
-                <span class="disc">{s.name.slice(0, 1).toUpperCase()}</span>
+                <span class="disc">{initial(s.name)}</span>
                 <b>{s.name}</b>
                 <small>{s.id === room.me ? 'You' : s.bot ? 'Bot' : room.online(s.id) ? '' : 'Away'}</small>
               </button>
               {boss && s.id !== room.me && (
-                <button type="button" class="quiet" aria-label={`Remove ${s.name}`} disabled={busy} onClick={() => act({ type: 'remove', seat: i })}>
+                <button type="button" class="quiet" aria-label={`Remove ${s.name}`} disabled={busy} onClick={() => act({ type: 'remove', id: s.id })}>
                   Remove
                 </button>
               )}
@@ -486,6 +489,7 @@ function Lobby({ room, invite, setOpen }) {
             )}
           </div>
         )}
+        {t.wait.length > 0 && <p>Next in line for a seat: {t.wait.map((w) => w.name).join(', ')}</p>}
         {boss && n > 1 && (
           <p class="hint">
             {from !== null
@@ -529,6 +533,8 @@ function Lobby({ room, invite, setOpen }) {
               )
             )}
           </>
+        ) : room.seat < 0 && t.wait.some((w) => w.id === room.me) ? (
+          <p>The table is full, so you're in line. You get the next free seat, and you can watch until then.</p>
         ) : (
           <p>{room.ownerName} deals when everyone's in.</p>
         )}

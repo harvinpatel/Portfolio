@@ -74,13 +74,22 @@ export const minNextBid = (t) => (t.hand.bid.amt ? t.hand.bid.amt + 5 : lowestBi
 export const mustBid = (t) => t.hand.bid.out.filter((x) => !x).length === 1 && !t.hand.bid.amt;
 
 const BOT_NAMES = ['Popat', 'Champak', 'Chhagan', 'Magan', 'Jetha', 'Bhikhu', 'Raman', 'Kanti'];
-const cleanName = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Player';
-
-function freshBot(t) {
-  const used = t.seats.map((s) => s.name);
-  const name = BOT_NAMES.find((x) => !used.includes(x)) || 'Bot';
-  return { id: 'bot-' + newId(), name, bot: true, auto: false };
+// Counts by character, so an emoji is never cut in half.
+const cut = (s, n) => Array.from(s).filter((c) => !/^[\ud800-\udfff]$/.test(c)).slice(0, n).join('');
+// Two people called Meet become Meet and Meet 2. Bots keep whatever name they took over.
+function nameFor(t, id, typed) {
+  const name = cut(String(typed || '').replace(/\s+/g, ' ').trim(), 14).trim() || 'Player';
+  const taken = [...t.seats.filter((s) => !s.bot), ...t.wait].filter((p) => p.id !== id).map((p) => p.name.toLowerCase());
+  let x = name;
+  for (let i = 2; taken.includes(x.toLowerCase()); i++) x = `${cut(name, 12).trim()} ${i}`;
+  return x;
 }
+
+function botName(t) {
+  const used = t.seats.map((s) => s.name.toLowerCase());
+  return BOT_NAMES.find((x) => !used.includes(x.toLowerCase())) || 'Bot';
+}
+const freshBot = (t) => ({ id: 'bot-' + newId(), name: botName(t), bot: true, auto: false });
 
 // ---------- play helpers ----------
 
@@ -288,37 +297,36 @@ const lastBot = (t) => t.seats.map((s) => s.bot).lastIndexOf(true);
 
 const ACTIONS = {
   // people
+  // Everyone queues. In the lobby whoever is in the queue sits down while there's room.
   join(t, seat, a, by) {
-    const name = cleanName(a.name);
+    const name = nameFor(t, by.id, a.name);
     if (seat >= 0) {
       t.seats[seat].name = name;
       t.seats[seat].auto = false;
       return;
     }
-    const mine = { id: by.id, name, bot: false, auto: false };
-    if (t.phase === 'lobby') {
-      const bot = lastBot(t);
-      if (bot >= 0) t.seats[bot] = mine;
-      else if (t.seats.length < MAX_SEATS) t.seats.push(mine);
-      else fail('This table is full');
-      t.wait = t.wait.filter((w) => w.id !== by.id);
-      return;
-    }
     const w = t.wait.find((x) => x.id === by.id);
     if (w) w.name = name;
     else t.wait.push({ id: by.id, name });
+    if (t.phase === 'lobby') seatWaiting(t);
   },
   leave(t, seat, a, by) {
     t.wait = t.wait.filter((w) => w.id !== by.id);
     if (seat < 0) return;
-    if (t.phase === 'lobby') t.seats.splice(seat, 1);
-    else t.seats[seat] = { id: 'bot-' + newId(), name: t.seats[seat].name, bot: true, auto: false };
+    if (t.phase === 'lobby') {
+      t.seats.splice(seat, 1);
+      seatWaiting(t);
+    } else t.seats[seat] = { id: 'bot-' + newId(), name: t.seats[seat].name, bot: true, auto: false };
   },
+  // By id: the seats may have moved up since the button was drawn.
   remove(t, seat, a, by) {
     boss(by);
-    if (!t.seats[a.seat]) fail('That seat is empty');
-    if (t.phase === 'lobby') t.seats.splice(a.seat, 1);
-    else t.seats[a.seat] = { id: 'bot-' + newId(), name: t.seats[a.seat].name, bot: true, auto: false };
+    const i = a.id ? t.seats.findIndex((s) => s.id === a.id) : a.seat;
+    if (!t.seats[i]) return;
+    if (t.phase === 'lobby') {
+      t.seats.splice(i, 1);
+      seatWaiting(t);
+    } else t.seats[i] = { id: 'bot-' + newId(), name: t.seats[i].name, bot: true, auto: false };
   },
   // Someone watching takes over a bot's chair, or the chair of a player who dropped.
   take(t, seat, a, by) {
@@ -328,11 +336,13 @@ const ACTIONS = {
     t.seats[a.seat] = { id: by.id, name: w.name, bot: false, auto: false };
     t.wait = t.wait.filter((x) => x.id !== by.id);
   },
-  // A bot plays for someone who dropped, until they come back.
+  // A bot plays for someone who dropped, until their phone is back. With `idle` the
+  // phone is there but nobody is playing on it, so it waits until they say they're back.
   auto(t, seat, a) {
     if (seat < 0) fail('Only players can do that');
     const s = t.seats[a.seat] || fail('That seat is empty');
-    s.auto = !!a.on && !s.bot;
+    if (a.idle && (!t.hand || t.hand.turn !== a.seat)) return; // they just made their move
+    s.auto = !!a.on && !s.bot && (a.idle ? 'idle' : true);
   },
 
   // lobby
@@ -376,8 +386,11 @@ const ACTIONS = {
     if ([0, 1, 2, 3].includes(o.mates)) t.opts.mates = o.mates;
     if (['cut', 'bandh'].includes(o.sir)) t.opts.sir = o.sir;
   },
+  // Two people often tap one of these four at the same moment. The second tap
+  // finds it done already, and does nothing.
   start(t, seat, a, by) {
     boss(by);
+    if (t.phase === 'play') return;
     inLobby(t);
     if (!canDeal(t)) fail(`${GAMES[t.game].name} can't be dealt to ${t.seats.length} players`);
     const n = t.seats.length;
@@ -389,20 +402,20 @@ const ACTIONS = {
   },
   again(t, seat) {
     if (seat < 0) fail('Only players can deal');
-    if (t.phase !== 'play' || !t.hand || t.hand.phase !== 'done') fail('This hand is still going');
+    if (t.phase !== 'play' || !t.hand || t.hand.phase !== 'done') return;
     deal(t, nextDealer(t));
   },
   // Stop here and show the final points. A hand that isn't finished doesn't count.
   end(t, seat, a, by) {
     boss(by);
-    if (t.phase !== 'play') fail('No game is being played right now');
+    if (t.phase !== 'play') return;
     t.phase = t.match.log.length ? 'over' : 'lobby';
     t.hand = null;
     if (t.phase === 'lobby') backToLobby(t);
   },
   lobby(t, seat, a, by) {
     boss(by);
-    if (t.phase !== 'over') fail('Finish the game first');
+    if (t.phase !== 'over') return;
     backToLobby(t);
   },
 
@@ -480,7 +493,8 @@ const ACTIONS = {
       else if (wantsSecond(h, f) && copiesPlayed(h, f) < 2) flash(h, 'first', { seat, card: f });
       else {
         h.found[f] = seat;
-        if (!h.shown.includes(seat)) {
+        if (h.shown.includes(seat)) flash(h, 'again', { seat, card: f });
+        else {
           h.shown.push(seat);
           flash(h, 'bheru', { seat, card: f });
         }
@@ -512,13 +526,18 @@ function backToLobby(t) {
   t.hand = null;
   t.match = null;
   t.seats.forEach((s) => (s.auto = false));
-  for (const w of t.wait) {
-    const p = { id: w.id, name: w.name, bot: false, auto: false };
+  seatWaiting(t);
+}
+
+function seatWaiting(t) {
+  while (t.wait.length) {
     const bot = lastBot(t);
-    if (bot >= 0) t.seats[bot] = p;
-    else if (t.seats.length < MAX_SEATS) t.seats.push(p);
+    if (bot < 0 && t.seats.length >= MAX_SEATS) return;
+    const { id, name } = t.wait.shift();
+    t.seats.splice(bot < 0 ? t.seats.length : bot, 1, { id, name, bot: false, auto: false });
+    // a real Raman has sat down, so the bot called Raman picks another name
+    for (const s of t.seats) if (s.bot && s.name.toLowerCase() === name.toLowerCase()) s.name = botName(t);
   }
-  t.wait = t.wait.filter((w) => !t.seats.some((s) => s.id === w.id));
 }
 
 function passBid(t) {
