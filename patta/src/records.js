@@ -1,21 +1,24 @@
-// Every game is kept on this device, and the points can be emailed as a record.
+// Every game is kept on this device, and the points can leave it in two ways:
 //
-// The email goes through FormSubmit (formsubmit.co), a free service that turns a
-// post from a web page into an email. The address is typed in by whoever wants
-// the points, stays on their own device, and has to be confirmed once from
-// their inbox before anything is delivered.
+// - Anyone can open an email with the points filled in, in their own mail app.
+// - With a key from Web3Forms (web3forms.com, free), every finished game is
+//   emailed by itself. A key stands for one person's inbox and can do nothing
+//   but send mail there. It stays on the device it was typed into.
 
 import { GAMES, decksFor } from './engine.js';
 import { store } from './net.js';
 
-const SERVICE = 'https://formsubmit.co/ajax/';
+const SERVICE = 'https://api.web3forms.com/submit';
 const STALE = 2 * 3600e3; // a game nobody has touched for this long counts as finished
 
 const names = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
 const changed = () => dispatchEvent(new Event('patta:records'));
 
 export const games = () => store.get('games', []);
-export const mail = () => store.get('mail'); // { to, since, ok }
+export const mail = () => {
+  const m = store.get('mail'); // { key, since }
+  return m && m.key ? m : null;
+};
 
 // Called after every hand and when the game ends.
 export function keep(t) {
@@ -90,50 +93,78 @@ export function slipLine(g) {
 }
 const about = (g) => `${GAMES[g.game].name}, ${g.names.length} players, ${g.decks === 1 ? 'one deck' : 'two decks'}, ${g.log.length} ${g.log.length === 1 ? 'hand' : 'hands'}`;
 
-function rows(g) {
+function rows(g, hands = true) {
   const out = { Game: about(g), Played: when(g), Result: headline(g) };
   standings(g).forEach(([who, pts, kots], i) => {
-    out[`${i + 1}. ${who}`] = g.game === 'mk' ? `${pts} hands won, ${kots} kots` : `${pts} points`;
+    out[`${i + 1} ${who}`] = g.game === 'mk' ? `${pts} ${pts === 1 ? 'hand' : 'hands'} won, ${kots} ${kots === 1 ? 'kot' : 'kots'}` : `${pts} points`;
   });
-  g.log.forEach((x, i) => {
-    out[`Hand ${i + 1}`] = handLine(g, x);
-  });
+  if (hands)
+    g.log.forEach((x, i) => {
+      out[`Hand ${i + 1}`] = handLine(g, x);
+    });
   if (slipLine(g)) out[g.game === 'mk' ? 'Tens lost to mistakes' : 'Points lost to mistakes'] = slipLine(g);
   return out;
 }
 const subject = (g) => `Patta: ${headline(g)} (${GAMES[g.game].name}, ${new Date(g.at).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })})`;
-export const mailLink = (g, to = '') =>
-  `mailto:${to}?subject=${encodeURIComponent(subject(g))}&body=${encodeURIComponent(Object.entries(rows(g)).map(([k, v]) => `${k}: ${v}`).join('\n'))}`;
+const lines = (x) => Object.entries(x).map(([k, v]) => `${k}: ${v}`);
+export const inWords = (g) => lines(rows(g)).join('\n');
 
-// ---------- sending ----------
+// Some mail apps ignore a link that is too long, so a long game goes without its hands.
+export function mailLink(g) {
+  const link = (body) => `mailto:?subject=${encodeURIComponent(subject(g))}&body=${encodeURIComponent(body.join('\r\n'))}`;
+  const full = link(lines(rows(g)));
+  return full.length < 1900 ? full : link(lines(rows(g, false)));
+}
 
-export const validEmail = (s) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
-export function setMail(to) {
-  store.set('mail', to ? { to, since: Date.now() - 12 * 3600e3, ok: false } : null);
+// ---------- sending by itself ----------
+
+// Finds the key even when it was pasted with words around it.
+export const cleanKey = (s) => (String(s).toLowerCase().match(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/) || [''])[0];
+
+// Resolves to 'sent', 'badkey' or 'failed'.
+async function post(key, title, fields) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 20000);
+  try {
+    const r = await fetch(SERVICE, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ access_key: key, from_name: 'Patta', subject: title, ...fields }),
+      signal: stop.signal,
+    });
+    const x = await r.json();
+    if (x.success === true) return 'sent';
+    return r.status === 400 && /key|form id/i.test(x.message || '') ? 'badkey' : 'failed';
+  } catch {
+    return 'failed';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Sends a test straight away, so a wrong key shows up now and not after a long game.
+export async function turnOn(typed) {
+  const key = cleanKey(typed);
+  if (!key) return 'badkey';
+  const how = await post(key, 'Patta: your points will arrive here', { Note: 'Every game that ends on this device is emailed to you from now on.' });
+  if (how === 'sent') {
+    store.set('mail', { key, since: Date.now() - 12 * 3600e3 }); // tonight's games count too
+    changed();
+    sendWaiting();
+  }
+  return how;
+}
+export function turnOff() {
+  store.set('mail', null);
   changed();
 }
 
-// Resolves to 'sent', 'confirm' (waiting for the one-time confirmation) or 'failed'.
 export async function send(g) {
   const m = mail();
   if (!m) return 'failed';
-  let x;
-  try {
-    const r = await fetch(SERVICE + encodeURIComponent(m.to), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ _subject: subject(g), _template: 'table', _captcha: 'false', ...rows(g) }),
-    });
-    x = await r.json();
-  } catch {
-    return 'failed';
-  }
-  if (String(x.success) === 'true') {
-    store.set('mail', { ...mail(), ok: true });
-    mark(g.id, { sent: Date.now() });
-    return 'sent';
-  }
-  return /activat|confirm/i.test(x.message || '') ? 'confirm' : 'failed';
+  const how = await post(m.key, subject(g), rows(g));
+  if (how === 'sent') mark(g.id, { sent: Date.now() });
+  return how;
 }
 
 // Send whatever is finished and hasn't gone out yet. Games against bots only

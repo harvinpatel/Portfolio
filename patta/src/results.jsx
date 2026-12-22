@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { GAMES } from './engine.js';
 import { Chip } from './parts.jsx';
-import { games, handLine, headline, mail, mailLink, send, sendWaiting, setMail, slipLine, standings, validEmail, when } from './records.js';
+import { cleanKey, games, handLine, headline, inWords, mail, mailLink, send, sendWaiting, slipLine, standings, turnOff, turnOn, when } from './records.js';
 
 const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 
@@ -199,90 +199,122 @@ function Details({ g }) {
   );
 }
 
+function CopyPoints({ g }) {
+  const [done, setDone] = useState(false);
+  const copy = () => navigator.clipboard.writeText(inWords(g)).then(() => setDone(true), () => {});
+  if (!navigator.clipboard) return null;
+  return (
+    <button type="button" class="btn" onClick={copy}>
+      {done ? 'Copied' : 'Copy them'}
+    </button>
+  );
+}
+
 function EmailPoints({ g }) {
   useRecords();
-  const m = mail();
-  const [open, setOpen] = useState(false);
-  const [to, setTo] = useState(m ? m.to : '');
-  const [state, setState] = useState(null); // sending, confirm, failed, bad
+  const on = mail();
+  const [state, setState] = useState(null); // sending, badkey, failed
   const now = games().find((x) => x.id === g.id) || g;
+  const settle = (how) => setState(how === 'sent' || !how ? null : how);
 
-  const go = async () => {
-    const x = to.trim();
-    if (!validEmail(x)) return setState('bad');
-    if (!m || m.to !== x) setMail(x);
-    setState('sending');
-    const how = await send(now);
-    setState(how === 'sent' ? null : how);
-    if (how === 'sent') setOpen(false);
-  };
-  // A finished game goes out by itself once the address is set.
+  // With a key on this device, a finished game goes out by itself.
+  const due = !!on && !now.sent && now.over && now.people > 1;
   useEffect(() => {
-    if (!m || now.sent || !now.over || now.people < 2) return;
+    if (!due) return;
     setState('sending');
-    sendWaiting().then((how) => setState(how === 'sent' || !how ? null : how));
-  }, [now.over]);
+    sendWaiting().then(settle);
+  }, [due]);
 
-  const form = open || (!m && state !== null);
   return (
     <div class="email">
       {now.sent ? (
-        <p>
-          Points emailed to {m ? m.to : 'you'}.{' '}
-          <button type="button" class="link" onClick={() => setOpen(!open)}>
-            Change
-          </button>
-        </p>
+        <p>These points were emailed to you.</p>
       ) : state === 'sending' ? (
-        <p>Sending the points to {to.trim()}.</p>
-      ) : state === 'confirm' ? (
-        <>
-          <p>
-            Check {to.trim()} for a message from FormSubmit, the free service that delivers these. Tap the button in it once to confirm it's your address.
-            After that the points arrive by themselves when a game ends.
-          </p>
-          <button type="button" class="btn" onClick={go}>
-            I've confirmed, send them
-          </button>
-        </>
-      ) : state === 'failed' ? (
-        <>
-          <p>The email didn't go through. Your points are still saved here.</p>
-          <div class="acts">
-            <button type="button" class="btn" onClick={go}>
-              Try again
-            </button>
-            <a class="btn" href={mailLink(now, to.trim())}>
-              Use my mail app
-            </a>
-          </div>
-        </>
+        <p>Emailing you the points.</p>
       ) : (
-        !form && (
-          <button type="button" class="btn" onClick={() => (m ? go() : setOpen(true))}>
-            {m ? `Email the points to ${m.to}` : 'Email me the points'}
-          </button>
+        on &&
+        state && (
+          <p>
+            {state === 'badkey' ? 'Web3Forms turned your key down, so the email didn\'t go.' : 'The email didn\'t go through. It goes out the next time you open Patta.'}{' '}
+            <button
+              type="button"
+              class="link"
+              onClick={() => {
+                setState('sending');
+                send(now).then(settle);
+              }}
+            >
+              Try again now
+            </button>
+          </p>
         )
       )}
-      {form && state !== 'sending' && state !== 'confirm' && state !== 'failed' && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            go();
+      <div class="acts">
+        <a class="btn" href={mailLink(now)}>
+          Email these points
+        </a>
+        <CopyPoints g={now} />
+      </div>
+    </div>
+  );
+}
+
+// For whoever keeps the record: every finished game in their inbox, hands free.
+function AutoEmail() {
+  useRecords();
+  const [open, setOpen] = useState(false);
+  const [key, setKey] = useState('');
+  const [state, setState] = useState(null); // sending, sent, badkey, failed
+  const go = async (e) => {
+    e.preventDefault();
+    setState('sending');
+    const how = await turnOn(key);
+    setState(how);
+    if (how === 'sent') setOpen(false);
+  };
+  if (mail())
+    return (
+      <p class="auto">
+        {state === 'sent' && 'A test is on its way to your inbox. '}
+        Every game that ends on this device is emailed to you.{' '}
+        <button
+          type="button"
+          class="link"
+          onClick={() => {
+            turnOff();
+            setState(null);
           }}
         >
-          <label class="field">
-            <span>Send the points of every game to</span>
-            <input type="email" inputmode="email" autocomplete="email" value={to} onInput={(e) => setTo(e.target.value)} />
-            {state === 'bad' && <em>That doesn't look like an email address.</em>}
-          </label>
-          <p class="hint">Your address stays on this device. FormSubmit, a free service, delivers the email with everyone's names and points in it.</p>
-          <button type="submit" class="btn main">
-            Send
-          </button>
-        </form>
-      )}
-    </div>
+          Stop
+        </button>
+      </p>
+    );
+  if (!open)
+    return (
+      <button type="button" class="link auto" onClick={() => setOpen(true)}>
+        Email me every game automatically
+      </button>
+    );
+  return (
+    <form class="auto" onSubmit={go}>
+      <p>
+        Make a free key with your email address at{' '}
+        <a href="https://web3forms.com/" target="_blank" rel="noopener">
+          web3forms.com
+        </a>
+        , then paste it here. From then on, the points land in your inbox whenever a game ends.
+      </p>
+      <label class="field">
+        <span>Your Web3Forms key</span>
+        <input autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck={false} value={key} onInput={(e) => setKey(e.target.value)} />
+        {state === 'badkey' && <em>{cleanKey(key) ? "Web3Forms doesn't know this key. Copy it again from their email." : 'That isn\'t a whole key. It looks like 1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f.'}</em>}
+        {state === 'failed' && <em>Web3Forms didn't answer. Check your connection and try again.</em>}
+      </label>
+      <button type="submit" class="btn main" disabled={state === 'sending' || !key.trim()}>
+        {state === 'sending' ? 'Sending a test' : 'Turn on'}
+      </button>
+      <p class="hint">The key stays on this device. Web3Forms delivers the emails, with everyone's names and points in them.</p>
+    </form>
   );
 }
 
@@ -305,6 +337,7 @@ export function GameOver({ room }) {
         <h2>Keep a record</h2>
         <p class="hint">Saved on this device under Past games.</p>
         <EmailPoints g={g} />
+        <AutoEmail />
       </section>
       <div class="foot">
         {room.boss ? (
@@ -329,6 +362,7 @@ export function PastGames({ onBack }) {
       </button>
       <h1>Past games</h1>
       {!list.length && <p>Nothing here yet. Every game you play on this device is saved here with its points.</p>}
+      <AutoEmail />
       {list.map((g) => (
         <details key={g.id}>
           <summary>

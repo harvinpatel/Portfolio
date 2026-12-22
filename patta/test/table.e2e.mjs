@@ -11,7 +11,7 @@ const web = await site(8080);
 const relays = [await relay(9001), await relay(9002)];
 const spare = await relay(9003, 'public');
 const walls = [await wall(9101), await wall(9102)];
-const via = (two) => [...two.map((r) => ({ url: r.url })), { url: spare.url, login: 'public', spare: true }];
+const via = (two) => [{ url: spare.url, login: 'public', spare: true }, ...two.map((r) => ({ url: r.url }))];
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const problems = [];
@@ -345,6 +345,90 @@ const scenarios = {
     assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 250);
     console.log(`   phones locked and unlocked ${changes} times, the table changed hands ${d.e - 1} times, hand finished cleanly`);
     await close(all);
+  },
+
+  // The points leave by email, against a stand-in that answers the way Web3Forms does.
+  async email() {
+    const key = '1a2b3c4d-1a2b-4a2b-8a2b-1a2b3c4d5e6f';
+    const posts = [];
+    let up = true;
+    const host = await person('Harvin');
+    await host.context().route('https://api.web3forms.com/**', (r) => {
+      if (!up) return r.abort();
+      const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+      if (r.request().method() === 'OPTIONS') return r.fulfill({ status: 204, headers });
+      const x = r.request().postDataJSON();
+      if (x.access_key !== key) return r.fulfill({ status: 400, headers, json: { success: false, data: x, message: 'Invalid Form ID/Access Key! Please double check for extra space!' } });
+      posts.push(x);
+      return r.fulfill({ status: 200, headers, json: { success: true, body: { data: x, message: 'Email sent successfully!' } } });
+    });
+    await host.goto('http://localhost:8080/');
+    await press(host, 'Past games');
+    await press(host, 'Email me every game');
+    const box = 'form.auto input';
+    await host.fill(box, 'my key');
+    await press(host, 'Turn on');
+    await host.waitForSelector("text=That isn't a whole key");
+    await host.fill(box, key.replace('1a', '9f'));
+    await press(host, 'Turn on');
+    await host.waitForSelector("text=Web3Forms doesn't know this key");
+    await host.fill(box, ` Your Access Key: ${key.toUpperCase()} `);
+    await press(host, 'Turn on');
+    await host.waitForSelector('text=A test is on its way');
+    assert.equal(posts.length, 1);
+    console.log('   half a key, a wrong key and a right key each get the right answer');
+    if (process.env.SHOTS) await host.screenshot({ path: `${process.env.SHOTS}/mail-on.png` });
+    await press(host, 'Back');
+
+    const game = async (page) => {
+      const code = await start(page, 'kt');
+      const meet = await person('Meet');
+      await ready(meet, code);
+      await join(meet);
+      await until('two seated', async () => ((await state(page)) || { s: { seats: [] } }).s.seats.length === 2);
+      await press(page, 'Add 2 bots');
+      await until('four seated', async () => (await state(page)).s.seats.length === 4);
+      await press(page, 'Deal the cards');
+      await playOn([page, meet], handDone(page));
+      await press(page, 'End the game');
+      await page.click('text=Tap again to end');
+      await until('the game is over', async () => (await state(meet)).s.phase === 'over');
+      return meet;
+    };
+    let meet = await game(host);
+    await host.waitForSelector('text=These points were emailed to you');
+    await sleep(1500);
+    assert.equal(posts.length, 2, 'one email for one game');
+    const sent = posts[1];
+    assert.match(sent.subject, /^Patta: .+ \(Kali Teeri, /);
+    assert.match(sent.Game, /^Kali Teeri, 4 players, one deck, 1 hand$/);
+    assert.ok(Object.keys(sent).some((k) => /^\d Harvin$/.test(k)) && Object.keys(sent).some((k) => /^\d Meet$/.test(k)) && sent['Hand 1']);
+    console.log(`   sent by itself: "${sent.subject}"`);
+    const link = await meet.getAttribute('a[href^="mailto:"]', 'href');
+    const words = decodeURIComponent(link);
+    assert.ok(link.length < 2000 && words.includes('Harvin') && words.includes('Hand 1: '));
+    assert.equal(await meet.locator('text=These points were emailed').count(), 0);
+    console.log('   everyone else can send it from their own mail app');
+    if (process.env.SHOTS) for (const p of [host, meet]) await p.screenshot({ path: `${process.env.SHOTS}/over-${p.who}.png`, fullPage: true });
+    await close([meet]);
+
+    up = false;
+    await press(host, 'Back to the lobby');
+    await press(host, 'Leave');
+    await sleep(300);
+    await host.evaluate(() => [...document.querySelectorAll('.sheet button, dialog button')].find((b) => b.textContent.trim() === 'Leave').click());
+    meet = await game(host);
+    await host.waitForSelector("text=The email didn't go through");
+    await close([meet]);
+    up = true;
+    await host.reload();
+    await until('the missed email went out on the next visit', () => posts.length === 3);
+    await sleep(1500);
+    await host.reload();
+    await sleep(1500);
+    assert.equal(posts.length, 3, 'and only once');
+    console.log('   no signal at the end of a game: it went out on the next visit, once');
+    await close([host]);
   },
 
   async late() {

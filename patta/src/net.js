@@ -16,13 +16,14 @@
 import { apply } from './engine.js';
 import { autoStep } from './bots.js';
 
-// The first two carry every table. Some office, school and hotel networks block
+// HiveMQ and EMQX carry every table. Some office, school and hotel networks block
 // their ports, so the spare sits on the port every website uses. It stays silent
-// until somebody at the table can't reach the other two.
+// until somebody at the table can't reach the other two. It is opened first, so
+// that on those networks it doesn't queue behind two connections going nowhere.
 const RELAYS = [
+  { url: 'wss://public.cloud.shiftr.io/mqtt', login: 'public', spare: true },
   { url: 'wss://broker.hivemq.com:8884/mqtt' },
   { url: 'wss://broker.emqx.io:8084/mqtt' },
-  { url: 'wss://public.cloud.shiftr.io/mqtt', login: 'public', spare: true },
 ];
 
 const BEAT = 2500; // how often each device says it is here
@@ -151,7 +152,8 @@ class Relay {
   again() {
     clearTimeout(this.timer);
     this.tries++;
-    const wait = Math.min(8000, 300 * 2 ** this.tries) * (0.7 + Math.random() * 0.6);
+    const most = this.calm && this.calm() ? 30000 : 8000; // no rush while another relay works
+    const wait = Math.min(most, 300 * 2 ** this.tries) * (0.7 + Math.random() * 0.6);
     this.timer = setTimeout(() => this.open(), wait);
   }
   // Called when the screen comes back or the network changes.
@@ -439,6 +441,7 @@ export class Room {
     this.relays = (window.PATTA_RELAYS || RELAYS).map((where) => {
       const r = new Relay(where, 'patta/1/' + id.join(''), (b) => this.hear(b));
       r.onReady = () => (!r.spare || this.useSpare) && this.say('hi');
+      r.calm = () => this.relays.some((x) => x !== r && x.ready);
       return r;
     });
     this.wrapGoodbye();
@@ -591,6 +594,7 @@ export class Room {
     this.onChange();
   }
   save() {
+    if (this.left) return;
     store.set('table:' + this.code, this.doc);
     store.set('last', { code: this.code, at: Date.now() });
   }
@@ -604,6 +608,8 @@ export class Room {
   }
   async leave() {
     this.left = true;
+    store.set('table:' + this.code, null);
+    store.set('last', null);
     const d = this.doc;
     if (d && this.hosting) {
       const next = this.heirs().find((id) => id !== this.me);
@@ -615,8 +621,6 @@ export class Room {
       }
     } else if (d) await this.say('do', { a: randomId(), x: { type: 'leave' } });
     this.goodbye();
-    store.set('table:' + this.code, null);
-    store.set('last', null);
     this.close();
   }
   close() {

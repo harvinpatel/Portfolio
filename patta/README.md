@@ -10,7 +10,7 @@ Kali Teeri and Mindi Kot online. One person starts a table, sends the link or th
 - **Points counter:** points in hand and the target for both sides, all through the hand. The ring shows the same thing.
 - **Every hand is played to the last card.** Then the referee lists each player's mistakes and what they cost.
 - **Learn it:** a practice hand with a coach, for each game.
-- **Past games:** every game is saved on the device you play on. Put in your email once and the points arrive after each game.
+- **Past games:** every game is saved on the device you play on. Anyone can email the points from their own mail app. To get every game by email automatically, make a free key at [web3forms.com](https://web3forms.com/) and paste it in under Past games.
 
 ## House rules it plays by
 

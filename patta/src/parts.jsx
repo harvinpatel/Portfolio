@@ -87,7 +87,7 @@ const frame = (R) => ({
 // Five points a dot: one ring of fifty for one deck, two rings for two decks.
 // The bidder's side fills from the top to the right, everyone else from the top
 // to the left. The target is marked, so whoever's dots reach the mark first has it.
-export function PointsRing({ R, total = 250, target, mine, theirs, known, preview }) {
+export function PointsRing({ R, total = 250, target, mine, theirs, known, preview, clear }) {
   const rows = total / 250;
   const r = Math.min(5.6, R * 0.043) * (rows > 1 ? 0.88 : 1);
   const gap = r * 2.45;
@@ -108,9 +108,11 @@ export function PointsRing({ R, total = 250, target, mine, theirs, known, previe
       {target > 0 && !preview && (
         <g class="mark">
           <line x1={x1} y1={y1} x2={x2} y2={y2} />
-          <text x={lx} y={ly} dy=".35em" text-anchor="middle">
-            {target}
-          </text>
+          {(!clear || clear(lx, ly)) && (
+            <text x={lx} y={ly} dy=".35em" text-anchor="middle">
+              {target}
+            </text>
+          )}
         </g>
       )}
     </svg>

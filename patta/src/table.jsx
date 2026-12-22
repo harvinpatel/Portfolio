@@ -68,6 +68,13 @@ export function Table({ room, say, hint }) {
   const p = plan(size.w || 390, size.h || 400, n);
   const k = (s) => (s - from + n) % n;
 
+  // The number on the ring steps aside when a player sits right where it would go.
+  const clear = (x, y) =>
+    t.seats.every((_, i) => {
+      const at = p.seat(k(i));
+      return i === seat || Math.abs(at.x - p.cx - x) > 46 || Math.abs(at.y - p.cy - y) > 44;
+    });
+
   const [pick, setPick] = useState(null);
   const mine = seat >= 0 ? h.hands[seat] : [];
   const myTurn = seat >= 0 && h.turn === seat;
@@ -106,11 +113,11 @@ export function Table({ room, say, hint }) {
   };
 
   return (
-    <div class="play">
+    <div class={`play ${h.phase === 'done' ? 'ended' : ''}`}>
       <Counter t={t} seat={seat} />
       <div class="felt" ref={area}>
         <div class="centre" style={{ left: p.cx, top: p.cy }}>
-          <Ring t={t} seat={seat} R={p.R} />
+          <Ring t={t} seat={seat} R={p.R} clear={clear} />
           <Middle t={t} R={p.R} />
           <Trick t={t} p={p} k={k} />
         </div>
@@ -254,7 +261,7 @@ function pointsBySide(t, seat) {
 
 // ---------- ring and middle ----------
 
-function Ring({ t, seat, R }) {
+function Ring({ t, seat, R, clear }) {
   const h = t.hand;
   if (t.game === 'mk') {
     const us = seat < 0 ? 0 : seat % 2;
@@ -264,7 +271,7 @@ function Ring({ t, seat, R }) {
     );
   }
   if (!h.trump) return <PointsRing R={R} total={totalPoints(t)} target={h.bid.amt} mine={0} theirs={0} preview />;
-  return <PointsRing R={R} total={totalPoints(t)} target={h.bid.amt} {...pointsBySide(t, seat)} known={sidesKnown(t, seat)} />;
+  return <PointsRing R={R} total={totalPoints(t)} target={h.bid.amt} {...pointsBySide(t, seat)} known={sidesKnown(t, seat)} clear={clear} />;
 }
 
 function Middle({ t, R }) {
@@ -273,7 +280,9 @@ function Middle({ t, R }) {
   if (h.phase === 'bid' || h.phase === 'call')
     return h.bid.amt ? (
       <div class="middle" style={style}>
-        <b class="big">{h.bid.amt}</b>
+        <b class="big" style={{ fontSize: Math.min(58, R * 0.66) }}>
+          {h.bid.amt}
+        </b>
         <span>{t.seats[h.bid.by].name}</span>
       </div>
     ) : (
@@ -420,9 +429,10 @@ function Hand({ t, cards, can, choosing, pick, tap, hint }) {
   const W = w || 360;
   const m = cards.length;
   const phone = W < 640;
-  const cw = W < 480 ? (m > 18 ? 56 : 60) : W < 760 ? 70 : m > 14 ? 74 : 82;
+  const sideways = matchMedia('(max-height: 480px) and (orientation: landscape)').matches; // no height to spare
+  const cw = sideways ? 54 : W < 480 ? (m > 18 ? 56 : 60) : W < 760 ? 70 : m > 14 ? 74 : 82;
   const ch = cw * 1.42;
-  const rows = phone ? (m <= 7 ? 1 : m <= 16 ? 2 : 3) : m > 14 ? 2 : 1;
+  const rows = sideways ? (m <= 13 ? 1 : 2) : phone ? (m <= 7 ? 1 : m <= 16 ? 2 : 3) : m > 14 ? 2 : 1;
   const per = Math.ceil(m / rows);
   const lift = 14;
   const gap = ch * (rows === 3 ? 0.58 : 0.64);
