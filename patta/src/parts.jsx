@@ -21,8 +21,9 @@ const LONG = { A: 'Ace', K: 'King', Q: 'Queen', J: 'Jack', T: '10' };
 export const cardName = (c) => `${LONG[c[0]] || c[0]} of ${SUIT_NAME[suit(c)]}`;
 
 // A card named inside a sentence or a button.
-export const Chip = ({ c, cls = '' }) => (
-  <span class={`chip ${cls}`} role="img" aria-label={cardName(c)}>
+export const Chip = ({ c, nth, cls = '' }) => (
+  <span class={`chip ${cls}`} role="img" aria-label={nth ? `${nth} ${cardName(c)}` : cardName(c)}>
+    {nth && <i>{nth}</i>}
     {rankLabel(c)}
     <Suit s={suit(c)} />
   </span>

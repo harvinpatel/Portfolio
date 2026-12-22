@@ -642,7 +642,7 @@ function Rules({ t }) {
         The highest bidder picks the trump and calls {mates === 1 ? 'a card' : `${mates} cards`} to find their bheru, the partner{mates === 1 ? '' : 's'} for that hand.{' '}
         {decks === 1
           ? `Whoever holds ${mates === 1 ? 'it' : 'one'} is with them, and nobody else knows until the card is played.`
-          : `The first other player to put ${mates === 1 ? 'it' : 'one'} down is with them.`}
+          : `There are two of each card, so they also say whether the 1st or the 2nd one played is with them. If they hold one themselves, it's whoever has the other.`}
       </p>
       <p>The bidder leads. Follow suit if you can, otherwise play anything. The highest trump takes the trick, or the highest card of the suit led.</p>
       {twins}

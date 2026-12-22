@@ -19,7 +19,7 @@ Kali Teeri and Mindi Kot online. One person starts a table, sends the link or th
 | 3 of spades | Worth 30, ranks as a normal 3 | Or it beats every card |
 | Lowest bid | 150 with one deck, 300 with two | 130 or 170 (260 or 340) |
 | Bheru called | 1 for 4 or 5 players, 2 for 6 or 7, 3 for 8 | 1 to 3, depending on the table |
-| Two decks | First other player to put the called card down is the bheru | |
+| Called card, two decks | First other player to put it down is the bheru | 1st or 2nd one played, chosen card by card when calling |
 | Same card twice in a trick | The later one wins | |
 | Bid made | Bidder and bheru each score the bid | |
 | Bid missed | Everyone else scores the bid | |

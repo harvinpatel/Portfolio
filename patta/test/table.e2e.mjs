@@ -63,6 +63,8 @@ const tapOnce = (page) => page.evaluate(() => {
   if (box) {
     if (!$('.suits .on')) return void any(all('.suits button')).click();
     const go = box.querySelector('.wide');
+    const flip = all('.pair button').filter((x) => !x.classList.contains('on'));
+    if (!go.disabled && flip.length && Math.random() < 0.5) return void any(flip).click(); // 1st or 2nd one played
     if (!go.disabled) return void go.click();
     const free = all('.ranks button').filter((x) => !x.disabled && !x.classList.contains('on'));
     if (!free.length || Math.random() < 0.2) return void any(all('.tabs button')).click();
@@ -140,6 +142,12 @@ const scenarios = {
     const d = await agree(all);
     assert.equal(d.s.hand.past.length, 13);
     assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 500);
+    const { calls, second, found, bid, past } = d.s.hand;
+    for (const f of calls) {
+      const down = past.flatMap((k) => k.p).filter(([s, c]) => c.startsWith(f) && s !== bid.by);
+      assert.equal(found[f], down[second.includes(f) ? 1 : 0][0]);
+    }
+    console.log(`   called ${calls.map((f) => `${second.includes(f) ? '2nd' : '1st'} ${f}`).join(', ')}, and the right people were bheru`);
     const seen = await Promise.all(all.map((p) => p.textContent('.scores tbody')));
     console.log(`   eight people, two decks, 104 cards played, 500 points, ${d.s.hand.result.made ? 'bid made' : 'bid missed'}, ${d.s.hand.review.length} mistakes found`);
     assert.ok(seen.every((x) => x.includes(String(d.s.hand.result.amt))));
@@ -345,6 +353,42 @@ const scenarios = {
     assert.equal(d.s.hand.pts.reduce((a, b) => a + b, 0), 250);
     console.log(`   phones locked and unlocked ${changes} times, the table changed hands ${d.e - 1} times, hand finished cleanly`);
     await close(all);
+  },
+
+  // Both practice hands, start to finish, doing what the coach says.
+  async practice() {
+    for (const [n, name] of [[1, 'Kali Teeri'], [2, 'Mindi Kot']]) {
+      const p = await person('Learner');
+      await p.goto('http://localhost:8080/');
+      await p.click(`.game:nth-child(${n}) .btn:nth-child(2)`);
+      await p.waitForSelector('.coach');
+      const t0 = Date.now();
+      let steps = 0;
+      while (await p.locator('.coach').count()) {
+        if (Date.now() - t0 > 90000) throw new Error(`stuck at: ${await p.textContent('.coach p')}`);
+        if (await p.locator('.coach .btn').count()) {
+          await p.click('.coach .btn');
+          steps++;
+        } else if (await p.locator('.hand .hint').count()) {
+          await p.click('.hand .hint');
+          await p.click('.prompt .main');
+          steps++;
+        } else if (await p.locator('.bidding').count()) {
+          await p.click('.bidding .main');
+          steps++;
+        } else if (await p.locator('.callbox').count()) {
+          await p.click('.suits button:nth-child(3)'); // clubs, and the ace of spades
+          await p.click('.tabs button:nth-child(1)');
+          await p.click('.ranks button:nth-child(1)');
+          await p.click('.callbox .wide');
+          steps++;
+        }
+        await sleep(120);
+      }
+      await p.waitForSelector('.home, .game');
+      console.log(`   ${name}: ${steps} steps, finished in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+      await close([p]);
+    }
   },
 
   // The points leave by email, against a stand-in that answers the way Web3Forms does.

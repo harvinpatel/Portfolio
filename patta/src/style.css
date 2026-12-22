@@ -248,6 +248,12 @@ p .link {
 .chip .red {
   color: var(--red);
 }
+.chip i {
+  margin-right: 2px;
+  font-size: 0.8em;
+  font-style: normal;
+  font-weight: 500;
+}
 .chip.found {
   background: var(--haldi);
 }
@@ -789,6 +795,7 @@ p .link {
 }
 .between .calls {
   overflow: visible;
+  white-space: normal;
 }
 .between .chip {
   margin-left: 2px;
@@ -937,6 +944,9 @@ p .link {
 }
 .flash > .suit.red {
   color: var(--red);
+}
+.flash .chip + .chip {
+  margin-left: 4px;
 }
 
 /* ---------- your side of the table ---------- */
@@ -1136,6 +1146,71 @@ p .link {
 .ranks .on {
   background: var(--haldi);
   color: var(--ink);
+}
+
+.which {
+  flex: none;
+}
+.pairs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 6px;
+}
+.pair {
+  flex: 1 1 100px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.pair .chip {
+  min-width: 34px;
+  padding: 3px 3px 1px;
+  justify-content: center;
+}
+.pair button {
+  flex: 1;
+  min-width: 30px;
+  min-height: 40px;
+  padding: 4px 0 0;
+  border-radius: 8px;
+  background: var(--neel-lift);
+  font-size: 15px;
+  font-weight: 700;
+}
+.pair .on {
+  background: var(--haldi);
+  color: var(--ink);
+}
+.pair em {
+  font-size: 14px;
+  font-style: normal;
+  line-height: 1.2;
+  color: var(--chalk-soft);
+}
+/* most phones, once the browser's own bars are on the screen */
+@media (max-height: 720px) and (orientation: portrait) {
+  .callbox {
+    padding: 10px 14px 12px;
+    gap: 9px;
+  }
+  .callbox.twins .hint {
+    display: none;
+  }
+  .callbox .btn {
+    min-height: 46px;
+  }
+  .pickers {
+    gap: 9px;
+  }
+  .suits button {
+    min-height: 42px;
+  }
+  .tabs button,
+  .ranks button,
+  .pair button {
+    min-height: 37px;
+  }
 }
 
 /* ---------- end of a hand, end of a game ---------- */
@@ -1471,6 +1546,18 @@ form.auto {
   .bidding .btn {
     white-space: nowrap;
   }
+  .seat {
+    width: 72px;
+  }
+  .seat .disc {
+    width: 34px;
+    height: 34px;
+    font-size: 17px;
+  }
+  .seat b,
+  .seat span {
+    font-size: 14px;
+  }
   .stepper output {
     width: 64px;
   }
@@ -1494,7 +1581,8 @@ form.auto {
     min-height: 40px;
   }
   .tabs button,
-  .ranks button {
+  .ranks button,
+  .pair button {
     min-height: 34px;
   }
   .callbox .btn {
@@ -1502,6 +1590,38 @@ form.auto {
   }
   .toast {
     bottom: 24px;
+  }
+  /* calling a bheru takes the whole table, with the buttons above your cards */
+  .shell:not(.practice) .calling .felt {
+    position: static;
+  }
+  .shell:not(.practice) .calling .callbox {
+    top: 0;
+    left: 0;
+    width: 100%;
+    max-height: none;
+    border-radius: 0;
+    transform: none;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 50%);
+    grid-template-rows: auto auto 1fr;
+    column-gap: 16px;
+  }
+  .shell:not(.practice) .calling .pickers {
+    grid-row: 1 / -1;
+    align-content: start;
+  }
+  .shell:not(.practice) .calling .which,
+  .shell:not(.practice) .calling .callbox > .btn {
+    grid-column: 2;
+    margin-right: 6px;
+  }
+  .shell:not(.practice) .calling .callbox > .btn {
+    width: auto;
+  }
+  .shell:not(.practice) .calling .mine {
+    position: relative;
+    z-index: 9;
   }
   /* the practice coach sits in the free space above your cards */
   .practice {

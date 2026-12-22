@@ -20,34 +20,35 @@ export function review(t) {
   const x = { trump: h.trump, top3: kt && t.opts.top3 };
   const value = (c) => (kt ? points(c) : c[0] === 'T' ? 10 : 0);
   const plays = h.past.flatMap((k, i) => k.p.map(([seat, card, trump], j) => ({ seat, card, trump: !!trump, i, at: i * n + j })));
-  const twoDecks = plays.some((p) => p.card.length > 2);
   const side = kt ? h.result.side : null;
   const onBidSide = (s) => (kt ? side.includes(s) : s % 2 === 0);
   const together = (a, b) => onBidSide(a) === onBidSide(b);
   const trickOf = (card, seat) => plays.find((p) => p.card === card && p.seat === seat).i;
 
-  // When each called card came down.
+  // When each called card showed its bheru.
   const foundAt = {};
   if (kt)
-    for (const p of plays) {
-      const f = face(p.card);
-      if (h.calls.includes(f) && foundAt[f] === undefined && p.seat !== h.bid.by) foundAt[f] = p.at;
+    for (const f of h.calls) {
+      const at = plays.filter((p) => face(p.card) === f && p.seat !== h.bid.by).map((p) => p.at);
+      foundAt[f] = (h.second || []).includes(f) ? at[1] : at[0];
     }
 
   // What player a could tell about player b just before play number `at`:
   // 1 same side, -1 other side, 0 no way to know yet.
   function knows(a, b, at) {
     if (!kt) return together(a, b) ? 1 : -1;
-    const holds = (f) => plays.some((p) => p.seat === a && p.at >= at && face(p.card) === f);
+    const rest = (f) => plays.filter((p) => p.at >= at && face(p.card) === f); // copies still to come
+    const holds = (f) => rest(f).some((p) => p.seat === a);
+    const sure = (f) => rest(f).every((p) => p.seat === a); // nobody else can be the one
     const open = h.calls.filter((f) => !(foundAt[f] < at));
     const shown = new Set([h.bid.by, ...h.calls.filter((f) => foundAt[f] < at).map((f) => h.found[f])]);
     let mine = shown.has(a);
     if (!mine && open.some(holds)) {
-      if (twoDecks) return 0; // might still become the bheru
+      if (!open.some(sure)) return 0; // might still become the bheru
       mine = true;
     }
-    let theirs = shown.has(b);
-    if (!theirs && !open.every((f) => !twoDecks && a !== h.bid.by && holds(f))) return 0;
+    const theirs = shown.has(b);
+    if (!theirs && !open.every(sure)) return 0;
     return mine === theirs ? 1 : -1;
   }
 

@@ -155,22 +155,28 @@ function need(t, game, phase, seat) {
 
 // ---------- who is on which side (Kali Teeri) ----------
 
-const copiesHeld = (h, seat, f) => (seat >= 0 ? h.hands[seat].filter((c) => face(c) === f).length : 0);
-const copiesOut = (t, f) => deckOf(t).filter((c) => face(c) === f).length;
+const count = (cards, f) => cards.filter((c) => face(c) === f).length;
+const copiesHeld = (h, seat, f) => (seat >= 0 ? count(h.hands[seat], f) : 0);
+const copiesOut = (t, f) => count(deckOf(t), f);
+const copiesPlayed = (h, f) => count([...h.past.flatMap((k) => k.p.map(([, c]) => c)), ...h.trick.plays.map((p) => p.card)], f);
 const unfound = (h) => h.calls.filter((f) => h.found[f] === undefined);
+// With two decks the bidder says whether the 1st or the 2nd copy played finds the bheru.
+export const wantsSecond = (h, f) => (h.second || []).includes(f);
 
 // Called cards this seat still holds. With one deck that makes them the bheru.
-// With two, only if they get theirs down before the other copy.
+// With two it depends on when the other copy comes down.
 export const holdsCall = (t, seat) =>
   t.hand.trump && seat !== t.hand.bid.by ? unfound(t.hand).filter((f) => copiesHeld(t.hand, seat, f)) : [];
-export const surelyBheru = (t, seat) =>
-  holdsCall(t, seat).some((f) => copiesHeld(t.hand, seat, f) === copiesOut(t, f));
+// Every copy still to be played is in this hand, so nobody else can be the one.
+const holdsTheRest = (t, seat, f) =>
+  seat !== t.hand.bid.by && copiesHeld(t.hand, seat, f) === copiesOut(t, f) - copiesPlayed(t.hand, f);
+export const surelyBheru = (t, seat) => holdsCall(t, seat).some((f) => holdsTheRest(t, seat, f));
 
 // Whether this seat can already tell who is on whose side.
 export function sidesKnown(t, seat) {
   const h = t.hand;
   if (h.phase === 'done') return true;
-  return !!h.trump && unfound(h).every((f) => seat !== h.bid.by && copiesHeld(h, seat, f) === copiesOut(t, f));
+  return !!h.trump && unfound(h).every((f) => holdsTheRest(t, seat, f));
 }
 
 export const bidSide = (h) => [h.bid.by, ...h.shown];
@@ -209,7 +215,8 @@ function deal(t, dealer) {
     h.phase = 'bid';
     h.bid = { amt: 0, by: -1, out: Array(n).fill(false), says: Array(n).fill(null) };
     h.calls = []; // called cards, as faces
-    h.found = {}; // called card: the seat that played it
+    h.second = []; // the ones where the 2nd copy played finds the bheru, not the 1st
+    h.found = {}; // called card: the seat it made a bheru
     h.shown = []; // bheru everyone knows about, in the order they showed
   } else if (t.opts.sir === 'bandh') h.phase = 'hide';
   t.hand = h;
@@ -426,9 +433,12 @@ const ACTIONS = {
     }
     h.trump = a.trump;
     h.calls = cards;
+    // A bidder who holds one copy is looking for the other, whenever it comes.
+    const second = (a.second || []).map(face);
+    h.second = cards.filter((f) => second.includes(f) && copiesOut(t, f) > 1 && !copiesHeld(h, seat, f));
     h.phase = 'play';
     h.turn = seat;
-    flash(h, 'call', { seat, suit: a.trump, cards });
+    flash(h, 'call', { seat, suit: a.trump, cards, second: h.second });
   },
 
   // Mindi Kot, bandh sir
@@ -461,11 +471,15 @@ const ACTIONS = {
     h.hands[seat] = h.hands[seat].filter((c) => c !== a.card);
     h.trick.plays.push({ seat, card: a.card, trump: !!h.trump && suitOf(a.card, rulesOf(t)) === h.trump });
     const f = face(a.card);
-    if (t.game === 'kt' && h.calls.includes(f) && h.found[f] === undefined && seat !== h.bid.by) {
-      h.found[f] = seat;
-      if (!h.shown.includes(seat)) {
-        h.shown.push(seat);
-        flash(h, 'bheru', { seat, card: f });
+    if (t.game === 'kt' && h.calls.includes(f) && h.found[f] === undefined) {
+      if (seat === h.bid.by) flash(h, 'own', { seat, card: f }); // two decks: the bidder had one of the two
+      else if (wantsSecond(h, f) && copiesPlayed(h, f) < 2) flash(h, 'first', { seat, card: f });
+      else {
+        h.found[f] = seat;
+        if (!h.shown.includes(seat)) {
+          h.shown.push(seat);
+          flash(h, 'bheru', { seat, card: f });
+        }
       }
     }
     if (h.trick.plays.length === t.seats.length) {

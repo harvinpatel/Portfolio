@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deckFor, points } from '../src/cards.js';
+import { deckFor, face, points } from '../src/cards.js';
 import {
-  GAMES, apply, canOpen, deckOf, decksFor, holdsCall, legal, matesFor, minNextBid, newTable, setRandom,
+  GAMES, apply, canOpen, deckOf, decksFor, holdsCall, legal, matesFor, minNextBid, mySide, newTable, setRandom,
   sidesKnown, surelyBheru, teamTally, totalPoints,
 } from '../src/engine.js';
 import { autoStep, botMove } from '../src/bots.js';
@@ -181,6 +181,54 @@ test('two decks: the first other player to put the called card down is the bheru
   assert.equal(apply(t, { seat: 0 }, { type: 'call', trump: 'C', cards: ['AH'] }).hand.phase, 'play');
 });
 
+test('two decks: the bidder can ask for the second one played instead', () => {
+  const x = { trump: 'C', calls: ['AH'], second: ['AH'], found: {}, shown: [], bid: bidding(300) };
+  // seats 1 and 2 hold one each, and neither can tell until one of them is down
+  let t = setUp('kt', ['9H 9S', 'AH 6S', 'AH2 7S', '6H 8S'], x, { decks: 2 });
+  assert.deepEqual([1, 2, 3].map((s) => mySide(t, s)), [0, 0, -1]);
+  t = playAll(t, ['9H', 'AH']);
+  assert.deepEqual(t.hand.shown, []);
+  assert.deepEqual([t.hand.flash.kind, t.hand.flash.seat, t.hand.flash.card], ['first', 1, 'AH']);
+  assert.equal(mySide(t, 1), -1); // went first, so against the bidder
+  assert.equal(surelyBheru(t, 2), true); // and whoever has the other one now knows
+  assert.equal(sidesKnown(t, 2), true);
+  assert.equal(sidesKnown(t, 3), false);
+  t = playAll(t, ['AH2', '6H']);
+  assert.deepEqual([t.hand.shown, t.hand.found], [[2], { AH: 2 }]);
+  assert.equal(t.hand.trick.win, 2); // the later twin takes the trick too
+
+  // someone holding both is the bheru either way, but only shows with the second
+  t = setUp('kt', ['9H 4H', '6S 7S', 'AH AH2', '6H 8H'], x, { decks: 2 });
+  assert.equal(surelyBheru(t, 2), true);
+  t = collect(playAll(t, ['9H', '6S', 'AH', '6H']));
+  assert.deepEqual(t.hand.shown, []);
+  assert.equal(surelyBheru(t, 2), true);
+  assert.deepEqual(playAll(t, ['AH2']).hand.shown, [2]);
+});
+
+test('two decks: first or second is chosen card by card', () => {
+  const six = ['AH QS QS2 2C', '4H', 'AH2', '6H', '5H', '7H'];
+  const call = (cards, second) =>
+    apply(setUp('kt', six, { phase: 'call', bid: bidding(300) }, { decks: 2 }), { seat: 0 }, { type: 'call', trump: 'C', cards, second }).hand;
+  assert.deepEqual(call(['KS', 'KD'], ['KD']).second, ['KD']);
+  assert.deepEqual(call(['KS', 'KD']).second, []); // first, unless told otherwise
+  assert.deepEqual(call(['KS', 'KD'], ['QD']).second, []); // not a card that was called
+  assert.deepEqual(call(['AH', 'KD'], ['AH', 'KD']).second, ['KD']); // holding one means you want the other
+  // with one deck there is no second one
+  const one = setUp('kt', ['9H', 'AH', '7H', '6H'], { phase: 'call', bid: bidding(150) });
+  assert.deepEqual(apply(one, { seat: 0 }, { type: 'call', trump: 'C', cards: ['AH'], second: ['AH'] }).hand.second, []);
+});
+
+test("two decks: once the bidder's own copy is down, the other holder is certain", () => {
+  const x = { trump: 'C', calls: ['AH'], found: {}, shown: [], bid: bidding(300) };
+  let t = setUp('kt', ['AH 9S', '4H 6S', 'AH2 7S', '6H 8S'], x, { decks: 2 });
+  assert.equal(mySide(t, 2), 0);
+  t = playAll(t, ['AH']);
+  assert.deepEqual([t.hand.flash.kind, t.hand.shown], ['own', []]); // the table says whose it was
+  assert.equal(mySide(t, 2), 1);
+  assert.equal(sidesKnown(t, 1), false);
+});
+
 test('scoring: every hand is played out, then the winning side each get the bid', () => {
   // Replay the last trick of a full hand with the points already taken fixed.
   const last = (pts) => {
@@ -305,14 +353,15 @@ test('the table knows when it has to act by itself', () => {
 // Plays the given tricks as the end of a hand, then returns what the referee
 // says about them. In Kali Teeri seat 0 is the bidder and seat 2 the bheru, who
 // showed in an earlier trick unless `hiddenBheru` says the card is still to come.
-function judged(game, tricks, { amt = 150, hiddenBheru = false } = {}) {
+function judged(game, tricks, { amt = 150, hiddenBheru = false, decks = 1, second = [] } = {}) {
   const hands = [[], [], [], []];
   tricks.forEach(({ from, cards }) => cards.split(' ').forEach((c, i) => hands[(from + i) % 4].push(c)));
   const kt = game === 'kt';
   let t = setUp(
     game,
     hands.map((h) => h.join(' ')),
-    kt ? { trump: 'C', bid: bidding(amt), calls: ['AD'], found: hiddenBheru ? {} : { AD: 2 }, shown: hiddenBheru ? [] : [2] } : {},
+    kt ? { trump: 'C', bid: bidding(amt), calls: ['AD'], second, found: hiddenBheru ? {} : { AD: 2 }, shown: hiddenBheru ? [] : [2] } : {},
+    { decks },
   );
   t.hand.turn = tricks[0].from;
   const skip = deckOf(t).length / 4 - tricks.length;
@@ -380,6 +429,20 @@ test('referee: nothing you could not have known is held against you', () => {
   assert.deepEqual(of(r, 3), []);
 });
 
+test('referee: with the second one called, you are judged from the moment you could know', () => {
+  const rest = [
+    { from: 1, cards: '8D AD2 9D 3D' },
+    { from: 2, cards: '4H 8H 9H 5S' },
+  ];
+  const first = { from: 0, cards: '4D AD 6D 7D' }; // seat 1 goes first, so seat 2 must be the bheru
+  const gift = { from: 1, cards: 'KH TH 6H 7H' }; // seat 2 hands seat 1 a ten
+  const how = { hiddenBheru: true, decks: 2, second: ['AD'], amt: 300 };
+  assert.deepEqual(of(judged('kt', [first, gift, ...rest], how), 2), [{ seat: 2, kind: 'gave', trick: 2, card: 'TH', better: '4H', cost: 10, who: 1 }]);
+  // the same ten before either ace is down: seat 1 could have been a friend
+  const early = [gift, { from: 1, cards: 'AD 6D 7D 4D' }, ...rest];
+  assert.deepEqual(of(judged('kt', early, how), 2), []);
+});
+
 test('referee: mindi kot counts tens, and bots are left alone', () => {
   const tricks = [
     { from: 0, cards: 'KH 6H 7H TH' },
@@ -429,6 +492,12 @@ for (const [game, sizes] of Object.entries(GAMES).map(([g, x]) => [g, x.sizes]))
                 assert.equal(r.made, r.got >= r.amt);
                 assert.equal(r.side.length, new Set(r.side).size);
                 assert.ok(r.side.length >= 2 && r.side.length <= 1 + matesFor(n, t.opts));
+                for (const f of h.calls) {
+                  const down = h.past.flatMap((k) => k.p).filter(([, c]) => face(c) === f);
+                  const others = down.filter(([s]) => s !== h.bid.by);
+                  if (h.second.includes(f)) assert.equal(others.length, 2); // never when the bidder held one
+                  assert.equal(h.found[f], others[h.second.includes(f) ? 1 : 0][0]);
+                }
               } else {
                 const { tens, tricks } = teamTally(t);
                 assert.equal(tens[0] + tens[1], total / 62.5);
@@ -452,6 +521,7 @@ for (const [game, sizes] of Object.entries(GAMES).map(([g, x]) => [g, x.sizes]))
             const seat = h.turn;
             let a = botMove(t, seat);
             if (brain === 'random') {
+              if (h.phase === 'call') a = { ...a, second: a.cards.filter(() => rnd(2)) };
               if (h.phase === 'bid') a = rnd(3) || h.bid.out.filter((x) => !x).length === 1 ? a : { type: 'pass' };
               if (h.phase === 'play') {
                 const can = legal(t, seat);

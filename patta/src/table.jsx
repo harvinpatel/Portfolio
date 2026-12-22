@@ -6,6 +6,7 @@ import {
   bidSide,
   canOpen,
   deckOf,
+  decksFor,
   holdsCall,
   ledSuit,
   legal,
@@ -19,6 +20,7 @@ import {
   teamTally,
   tensToWin,
   totalPoints,
+  wantsSecond,
   wonTricks,
 } from './engine.js';
 import { Card, Chip, PointsRing, Suit, TricksRing, cardName, play as sound, useSize } from './parts.jsx';
@@ -41,15 +43,25 @@ function plan(W, H, n) {
   const bend = (v) => Math.sign(v) * Math.abs(v) ** 0.7;
   const angle = (k) => (2 * Math.PI * k) / n;
   const tw = clamp(32, R * (n > 6 ? 0.36 : n > 4 ? 0.41 : 0.47), 88);
+  const chairs = Array.from({ length: n }, (_, k) => {
+    const y = bend(Math.cos(angle(k)));
+    return { x: cx + bend(Math.sin(angle(k))) * rx, y: cy + y * (y < 0 ? up : down) };
+  });
+  // On a short screen the chairs down each side would overlap, so space them out evenly.
+  for (const side of [-1, 1]) {
+    const col = chairs.slice(1).filter((c) => (c.x - cx) * side > 1).sort((a, b) => a.y - b.y);
+    if (!col.some((c, i) => i && c.y - col[i - 1].y < sh - 8 && Math.abs(c.x - col[i - 1].x) < sw)) continue;
+    col.forEach((c, i) => {
+      c.x = cx + ((c.x - cx) * (W / 2 - sw / 2 - 2)) / rx;
+      c.y = sh / 2 + ((H - sh) * i) / (col.length - 1);
+    });
+  }
   return {
     R,
     cx,
     cy,
     tw,
-    seat(k) {
-      const y = bend(Math.cos(angle(k)));
-      return { x: cx + bend(Math.sin(angle(k))) * rx, y: cy + y * (y < 0 ? up : down) };
-    },
+    seat: (k) => chairs[k],
     card(k) {
       const far = n > 6 ? 0.64 : n > 4 ? 0.6 : 0.52;
       return { x: Math.sin(angle(k)) * R * far, y: Math.cos(angle(k)) * R * far };
@@ -113,7 +125,7 @@ export function Table({ room, say, hint }) {
   };
 
   return (
-    <div class={`play ${h.phase === 'done' ? 'ended' : ''}`}>
+    <div class={`play ${h.phase === 'done' ? 'ended' : h.phase === 'call' && myTurn ? 'calling' : ''}`}>
       <Counter t={t} seat={seat} />
       <div class="felt" ref={area}>
         <div class="centre" style={{ left: p.cx, top: p.cy }}>
@@ -231,7 +243,7 @@ function Counter({ t, seat }) {
         <span class="calls">
           Bheru{' '}
           {h.calls.map((c) => (
-            <Chip key={c} c={c} cls={h.found[c] !== undefined ? 'found' : ''} />
+            <Chip key={c} c={c} nth={h.found[c] === undefined && nth(t, c, h.second)} cls={h.found[c] !== undefined ? 'found' : ''} />
           ))}
         </span>
         {h.shown.length > 0 && <small>{h.shown.map(who).join(', ')}</small>}
@@ -394,7 +406,20 @@ function Flash({ t, seat }) {
   const say = {
     call: () => (
       <>
-        Trump is {SUIT_NAME[show.suit]}. {who} {you ? 'call' : 'calls'} {show.cards.map((c) => <Chip key={c} c={c} />)}
+        Trump is {SUIT_NAME[show.suit]}. {who} {you ? 'call' : 'calls'}{' '}
+        {show.cards.map((c) => (
+          <Chip key={c} c={c} nth={nth(t, c, show.second)} />
+        ))}
+      </>
+    ),
+    first: () => (
+      <>
+        The 1st <Chip c={show.card} /> is out. Whoever plays the 2nd is {bidder} bheru.
+      </>
+    ),
+    own: () => (
+      <>
+        {who} had that <Chip c={show.card} />. {you ? 'Your' : 'The'} bheru has the other one.
       </>
     ),
     bheru: () => (
@@ -477,9 +502,15 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
     if (surelyBheru(t, seat) && !h.shown.includes(seat)) stats.push(`Secret: you are ${bidder}'s bheru.`);
     else if (held.length && !h.shown.includes(seat))
       stats.push(
-        <>
-          Play <Chip c={held[0]} /> before anyone else does and you're {bidder}'s bheru.
-        </>,
+        wantsSecond(h, held[0]) ? (
+          <>
+            If your <Chip c={held[0]} /> is the second one played, you're {bidder}'s bheru.
+          </>
+        ) : (
+          <>
+            Play <Chip c={held[0]} /> before anyone else does and you're {bidder}'s bheru.
+          </>
+        ),
       );
     stats.push(`You took ${h.pts[seat]} points.`);
   }
@@ -501,14 +532,7 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
       </div>
     );
   if (h.phase === 'bid' && h.turn === seat) return <BidBox key={h.no + '-' + h.bid.amt} t={t} room={room} busy={busy} />;
-  if (h.phase === 'call' && h.turn === seat)
-    return (
-      <div class="prompt yours">
-        <p>
-          <strong>You won the bid at {h.bid.amt}</strong> Pick the trump, then call your bheru.
-        </p>
-      </div>
-    );
+  if (h.phase === 'call' && h.turn === seat) return null; // the call panel says it all, and needs the room
 
   if (choosing) {
     const led = ledSuit(t);
@@ -639,23 +663,28 @@ function BidBox({ t, room, busy }) {
   );
 }
 
+// With two decks a called card also says which copy finds the bheru.
+const nth = (t, c, second = []) => (decksFor(t.seats.length, t.opts) > 1 ? (second.includes(c) ? '2nd' : '1st') : null);
+
 function CallBox({ t, seat, room, busy }) {
   const mine = t.hand.hands[seat];
   const want = matesFor(t.seats.length, t.opts);
   const deck = deckOf(t);
   const [trump, setTrump] = useState(null);
   const [calls, setCalls] = useState([]);
+  const [second, setSecond] = useState([]); // called cards where the 2nd one played is the bheru
   const [tab, setTab] = useState(null);
   const from = tab || trump || 'S';
   const toggle = (c) => setCalls(calls.includes(c) ? calls.filter((x) => x !== c) : want === 1 ? [c] : [...calls, c].slice(-want));
   const ranks = [...new Set(deck.filter((c) => suit(c) === from).map(face))].reverse();
   const count = (list, f) => list.filter((c) => face(c) === f).length;
   const left = want - calls.length;
+  const twins = decksFor(t.seats.length, t.opts) > 1;
   return (
-    <div class="callbox">
+    <div class={`callbox ${twins ? 'twins' : ''}`}>
       <div class="pickers">
       <div>
-        <h3>Trump</h3>
+        <h3>You won the bid at {t.hand.bid.amt}. Pick the trump.</h3>
         <div class="suits">
           {SUITS.map((s) => {
             const have = mine.filter((c) => suit(c) === s).length;
@@ -671,7 +700,7 @@ function CallBox({ t, seat, room, busy }) {
       <div>
         <h3>{want === 1 ? 'Call your bheru' : `Call ${want} bheru`}</h3>
         <p class="hint">
-          {deck.length > 52 ? 'The first other player to put the card down is your bheru.' : 'Whoever has the card is your bheru.'}
+          {twins ? 'There are two of each card. If you have one, your bheru is whoever has the other.' : 'Whoever has the card is your bheru.'}
         </p>
         <div class="tabs">
           {SUITS.map((s) => (
@@ -692,7 +721,31 @@ function CallBox({ t, seat, room, busy }) {
         </div>
       </div>
       </div>
-      <button type="button" class="btn main wide" disabled={busy || !trump || left > 0} onClick={() => room.act({ type: 'call', trump, cards: calls })}>
+      {twins && calls.length > 0 && (
+        <div class="which">
+          <h3>Your bheru plays it 1st or 2nd?</h3>
+          <div class="pairs">
+            {calls.map((c) => (
+              <div class="pair" key={c} role="group" aria-label={cardName(c)}>
+                <Chip c={c} />
+                {count(mine, c) ? (
+                  <em>The other one</em>
+                ) : (
+                  ['1st', '2nd'].map((x) => {
+                    const on = second.includes(c) === (x === '2nd');
+                    return (
+                      <button type="button" key={x} class={on ? 'on' : ''} aria-pressed={on} onClick={() => setSecond([...second.filter((q) => q !== c), ...(x === '2nd' ? [c] : [])])}>
+                        {x}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <button type="button" class="btn main wide" disabled={busy || !trump || left > 0} onClick={() => room.act({ type: 'call', trump, cards: calls, second })}>
         {!trump ? (
           'Pick a trump'
         ) : left > 0 ? (
@@ -701,7 +754,7 @@ function CallBox({ t, seat, room, busy }) {
           <>
             Start, calling{' '}
             {calls.map((c) => (
-              <Chip key={c} c={c} />
+              <Chip key={c} c={c} nth={count(mine, c) ? 'other' : nth(t, c, second)} />
             ))}
           </>
         )}

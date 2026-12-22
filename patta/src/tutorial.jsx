@@ -105,7 +105,8 @@ class Practice {
   act(x) {
     const s = this.tip;
     if (!s || !s.want) return this.onReject('Tap Next first');
-    const same = typeof s.want === 'string' ? x.type === 'play' && x.card === s.want : JSON.stringify(x) === JSON.stringify(s.want);
+    const want = typeof s.want === 'string' ? { type: 'play', card: s.want } : s.want;
+    const same = Object.keys(want).every((k) => String(x[k]) === String(want[k])); // only what the lesson asks for
     if (!same) return this.onReject(s.no || 'Play the card that stands out');
     this.step++;
     this.move({ seat: 0 }, x);
