@@ -1,12 +1,12 @@
 // The card table: points counter, seats, ring, trick, your hand, and whatever
 // you have to decide next.
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { SUITS, SUIT_NAME, face, points, rankLabel, suit } from './cards.js';
+import { SUITS, SUIT_NAME, face, points, rankLabel, suit, suitOf } from './cards.js';
 import {
   bidSide,
   canOpen,
   deckOf,
-  decksFor,
+  decksOf,
   holdsCall,
   ledSuit,
   legal,
@@ -15,17 +15,22 @@ import {
   minNextBid,
   mustBid,
   mySide,
+  needOf,
   playedOwn,
+  quota,
+  rulesOf,
   sidesKnown,
   surelyBheru,
   teamTally,
   tensToWin,
+  topCards,
   totalPoints,
   wantsSecond,
   wonTricks,
 } from './engine.js';
-import { Card, Chip, PointsRing, Suit, TricksRing, cardName, initial, play as sound, useSize } from './parts.jsx';
+import { Back, Card, Chip, PointsRing, Suit, TricksRing, cardName, initial, play as sound, useSize } from './parts.jsx';
 import { Result } from './results.jsx';
+import { Piles, PullBox, QuotaLine, QuotaRing, Quotas, SettleBox, TrumpBox, haath, onTable, owedLines, toneOf } from './tricks.jsx';
 
 const clamp = (lo, x, hi) => Math.max(lo, Math.min(x, hi));
 
@@ -35,9 +40,10 @@ function plan(W, H, n) {
   const small = W < 560;
   const sw = small ? 72 : 100;
   const sh = small ? 72 : 90;
-  const R = clamp(44, Math.min(W / 2 - sw - 6, (H - sh - 32) / 2), 205);
+  const head = n === 3 ? 14 : sh; // with three players nobody sits straight across
+  const R = clamp(44, Math.min(W / 2 - sw - 6, (H - head - 32) / 2), 205);
   const cx = W / 2;
-  const cy = Math.max(sh + 14 + R, (H + sh) / 2 - 2);
+  const cy = Math.max(head + 14 + R, (H + head) / 2 - 2);
   const rx = Math.min(W / 2 - sw / 2 - 2, R + sw / 2 + 34);
   const up = Math.min(cy - sh / 2 - 6, R + sh / 2 + 10);
   const down = Math.min(H - cy - sh / 2, R + 10);
@@ -70,6 +76,57 @@ function plan(W, H, n) {
   };
 }
 
+// 7-8 with cards on the table: theirs along the top, the trick in the middle with a
+// player on each side of it, and the line of dots at the bottom. When it's too short
+// for that, the player goes up next to their cards.
+function duel(W, H) {
+  const small = W < 560;
+  const sw = small ? 72 : 100;
+  const pile = clamp(38, Math.min((W - 40) / 5, H * 0.2), small ? 48 : 72); // width of a card in their row
+  const top = pile * 1.42 + 12;
+  const room = H - 26 - top;
+  const cy = top + room / 2;
+  const tw = clamp(34, room / 1.62, small ? 66 : 92);
+  const beside = room < 78;
+  return {
+    R: 90,
+    cx: W / 2,
+    cy,
+    tw,
+    pile,
+    shift: beside ? sw : 0, // how far their cards move over for that
+    line: { width: Math.min(W - 24, 15 * 24), y: H - 14 },
+    // next to the trick, and not all the way out at the side of a wide screen
+    seat: (k) => ({ x: W / 2 + (k ? -1 : 1) * Math.min(W / 2 - sw / 2 - 4, tw * 1.1 + sw / 2 + 40), y: beside && k ? top / 2 + 6 : cy }),
+    card: (k) => ({ x: (k ? -0.6 : 0.6) * tw, y: (k ? -0.06 : 0.06) * tw }),
+  };
+}
+
+// What this game's cards look like: in 2-3-5 and 7-8 the top sevens are dressed up.
+const look = (t) => (quota(t) && topCards(t).length ? 'q7' : t.game);
+
+// A beep and a buzz when it becomes your turn, and again if nothing happens for a while.
+const NUDGES = [10000, 22000, 36000];
+function useTurnCall(turn) {
+  const [nudge, setNudge] = useState(0);
+  useEffect(() => {
+    setNudge(0);
+    if (!turn) return;
+    const buzz = (x) => navigator.vibrate && navigator.vibrate(x);
+    sound('turn');
+    buzz([60, 70, 60]);
+    const later = NUDGES.map((ms, i) =>
+      setTimeout(() => {
+        setNudge(i + 1);
+        sound('nudge');
+        buzz([90, 80, 90, 80, 90]);
+      }, ms / (window.PATTA_SPEED || 1)),
+    );
+    return () => later.forEach(clearTimeout);
+  }, [turn]);
+  return nudge;
+}
+
 export function Table({ room, say, hint }) {
   const t = room.table;
   const h = t.hand;
@@ -78,7 +135,8 @@ export function Table({ room, say, hint }) {
   const from = seat < 0 ? 0 : seat;
   const area = useRef();
   const size = useSize(area);
-  const p = plan(size.w || 390, size.h || 400, n);
+  const laid = onTable(t);
+  const p = (laid ? duel : plan)(size.w || 390, size.h || 400, n);
   const k = (s) => (s - from + n) % n;
 
   // The number on the ring steps aside when a player sits right where it would go.
@@ -89,17 +147,17 @@ export function Table({ room, say, hint }) {
     });
 
   const [pick, setPick] = useState(null);
-  const mine = seat >= 0 ? h.hands[seat] : [];
+  // While someone picks from your cards, you see them in the order they do.
+  const picked = h.phase === 'pull' && h.pull.from === seat;
+  const mine = seat < 0 ? [] : picked ? h.pull.fan : h.hands[seat];
   const myTurn = seat >= 0 && h.turn === seat && t.seats[seat].auto !== 'idle';
-  const choosing = myTurn && (h.phase === 'play' || h.phase === 'hide');
-  const can = h.phase === 'hide' ? mine : legal(t, seat);
+  const choosing = myTurn && ['play', 'hide', 'give'].includes(h.phase);
+  const can = h.phase === 'hide' || h.phase === 'give' ? mine : legal(t, seat);
   const busy = !!room.pending;
   useEffect(() => setPick(null), [h.no, h.phase, h.turn]);
-  useEffect(() => {
-    if (!myTurn) return;
-    sound('turn');
-    if (navigator.vibrate) navigator.vibrate(35);
-  }, [myTurn, h.phase]);
+  // Looking at the card you just picked is still the same turn.
+  const stage = h.phase === 'give' ? 'pull' : h.phase;
+  const nudge = useTurnCall(myTurn && !room.paused ? [h.no, h.past.length, stage, h.queue ? h.queue.length : 0].join() : null);
   useEffect(() => {
     document.title = myTurn ? 'Your turn - Patta' : 'Patta';
     return () => (document.title = 'Patta');
@@ -114,7 +172,7 @@ export function Table({ room, say, hint }) {
 
   const put = (c) => {
     if (busy) return;
-    room.act({ type: h.phase === 'hide' ? 'hide' : 'play', card: c });
+    room.act({ type: h.phase, card: c }); // play it, hide it, or give it away
     setPick(null);
   };
   const tap = (c) => {
@@ -125,28 +183,52 @@ export function Table({ room, say, hint }) {
     else setPick(c);
   };
 
+  const Box = myTurn && !room.paused && { call: CallBox, trump: TrumpBox, pull: PullBox, settle: SettleBox }[h.phase];
+  const cards = { t, can, choosing, pick, tap, hint, game: look(t) };
+  const own = <MyPiles {...cards} seat={seat} />;
   return (
-    <div class={`play ${h.phase === 'done' ? 'ended' : h.phase === 'call' && myTurn ? 'calling' : ''}`}>
+    <div class={`play ${h.phase === 'done' ? 'ended' : Box ? 'calling' : ''} ${laid ? 'duel' : ''}`}>
+      {myTurn && !room.paused && <div class={`yours-now n${nudge}`} key={nudge} aria-hidden="true" />}
       <Counter t={t} seat={seat} />
       <div class="felt" ref={area}>
+        {laid && <Piles t={t} seat={(from + 1) % 2} w={p.pile} game={cards.game} shift={p.shift} />}
         <div class="centre" style={{ left: p.cx, top: p.cy }}>
-          <Ring t={t} seat={seat} R={p.R} clear={clear} />
-          <Middle t={t} R={p.R} />
+          {!laid && <Ring t={t} seat={seat} R={p.R} clear={clear} />}
+          <Middle t={t} seat={seat} p={p} laid={laid} />
           <Trick t={t} p={p} k={k} />
         </div>
+        {laid && (
+          <div class="along" style={{ top: p.line.y }}>
+            <QuotaLine t={t} seat={seat} width={p.line.width} />
+          </div>
+        )}
         {t.seats.map((s, i) => (i === seat ? null : <Seat key={i} t={t} i={i} room={room} at={p.seat(k(i))} seat={seat} />))}
         <Flash t={t} seat={seat} />
-        {h.phase === 'call' && myTurn && <CallBox t={t} seat={seat} room={room} busy={busy} />}
+        {Box && <Box key={[h.no, h.phase, h.pull && h.pull.fan].join()} {...{ t, seat, room, busy }} />}
       </div>
       {seat < 0 ? (
-        <Watching t={t} room={room} />
+        <Watching t={t} room={room} own={laid && own} />
       ) : (
         <div class="mine">
-          <Prompt {...{ t, seat, room, pick, put, busy, choosing }} />
-          <Hand {...{ t, cards: mine, can, choosing, pick, tap, hint, room }} />
+          {laid && own}
+          <Prompt {...{ t, seat, room, pick, put, busy, choosing, nudge }} />
+          <Hand {...cards} cards={mine} room={room} laid={laid} />
         </div>
       )}
       {h.phase === 'done' && <Result {...{ t, seat, room, busy }} />}
+    </div>
+  );
+}
+
+// Your five piles in 7-8, just above your hand.
+function MyPiles({ t, seat, ...rest }) {
+  const box = useRef();
+  const { w } = useSize(box);
+  const low = matchMedia('(max-height: 480px) and (orientation: landscape)').matches ? 44 : matchMedia('(max-height: 620px)').matches ? 50 : (w || 360) < 640 ? 58 : 74;
+  const cw = Math.min(low, ((w || 360) - 40) / 5);
+  return (
+    <div ref={box}>
+      <Piles t={t} seat={Math.max(0, seat)} w={cw} {...rest} {...(seat < 0 ? { tap: undefined, choosing: false } : {})} />
     </div>
   );
 }
@@ -176,6 +258,7 @@ const Side = ({ name, inHand, unit, target, more, made, tone }) => (
 function Counter({ t, seat }) {
   const h = t.hand;
   const who = (i) => (i === seat ? 'You' : t.seats[i].name);
+  if (quota(t)) return <Quotas t={t} seat={seat} />;
 
   if (t.game === 'mk') {
     const { tricks, tens } = teamTally(t);
@@ -190,7 +273,7 @@ function Counter({ t, seat }) {
         unit={tens[x] === 1 ? 'ten in hand' : 'tens in hand'}
         target={goal}
         made={tens[x] >= goal}
-        more={<i>{tricks[x]} {tricks[x] === 1 ? 'trick' : 'tricks'}</i>}
+        more={<i>{haath(tricks[x])}</i>}
       />
     );
     return (
@@ -283,6 +366,7 @@ function pointsBySide(t, seat) {
 
 function Ring({ t, seat, R, clear }) {
   const h = t.hand;
+  if (quota(t)) return <QuotaRing t={t} seat={seat} R={R} />;
   if (t.game === 'mk') {
     const us = seat < 0 ? 0 : seat % 2;
     const won = wonTricks(t);
@@ -294,9 +378,32 @@ function Ring({ t, seat, R, clear }) {
   return <PointsRing R={R} total={totalPoints(t)} target={h.bid.amt} {...pointsBySide(t, seat)} known={sidesKnown(t, seat)} clear={clear} />;
 }
 
-function Middle({ t, R }) {
+function Middle({ t, seat, p, laid }) {
   const h = t.hand;
+  const { R } = p;
   const style = { width: R * 1.4 };
+  if (h.phase === 'trump') {
+    if (seat < 0 || h.turn === seat) return null; // whoever picks has the panel in front of them
+    return (
+      <div class="middle" style={style}>
+        <b class="big" style={{ fontSize: laid ? Math.min(58, p.tw) : Math.min(72, R * 0.8) }}>
+          {needOf(t, seat)}
+        </b>
+        <span>haath for you</span>
+      </div>
+    );
+  }
+  // The card on its way between two players. Only they get to see it.
+  if (h.phase === 'pull' || h.phase === 'give') {
+    const mine = seat === h.pull.by || seat === h.pull.from;
+    const w = Math.min(laid ? p.tw : R * 0.95, 84);
+    return (
+      <div class="middle handed" key={h.pull.card || 'back'}>
+        {h.pull.card && mine ? <Card c={h.pull.card} game={look(t)} w={w} /> : <Back w={w} />}
+      </div>
+    );
+  }
+  if (laid) return null;
   if (h.phase === 'bid' || h.phase === 'call')
     return h.bid.amt ? (
       <div class="middle" style={style}>
@@ -326,13 +433,12 @@ function Trick({ t, p, k }) {
   const [sweep, setSweep] = useState(null);
   const was = useRef(done);
   useEffect(() => {
-    if (done > was.current && h.last) {
-      setSweep(h.last);
-      const x = setTimeout(() => setSweep(null), 420);
-      was.current = done;
-      return () => clearTimeout(x);
-    }
+    const swept = done > was.current ? h.last : null;
     was.current = done;
+    setSweep(swept);
+    if (!swept) return;
+    const x = setTimeout(() => setSweep(null), 420);
+    return () => clearTimeout(x);
   }, [done, h.no]);
   const show = (trick, swept) =>
     trick.plays.map(({ seat, card }) => {
@@ -353,7 +459,7 @@ function Trick({ t, p, k }) {
             '--ty': (to ? (k(trick.win) === 0 ? p.R * 1.4 : to.y - p.cy) : 0) + 'px',
           }}
         >
-          <Card c={card} game={t.game} w={p.tw} />
+          <Card c={card} game={look(t)} w={p.tw} />
         </div>
       );
     });
@@ -373,12 +479,14 @@ function Seat({ t, i, room, at, seat }) {
   const away = !s.bot && !room.online(s.id);
   const turn = h.turn === i;
   let tone = '';
-  if (t.game === 'mk') tone = i % 2 === (seat < 0 ? 0 : seat % 2) ? 'haldi' : 'majith';
+  if (quota(t)) tone = toneOf(t, i, seat);
+  else if (t.game === 'mk') tone = i % 2 === (seat < 0 ? 0 : seat % 2) ? 'haldi' : 'majith';
   else if (h.trump) tone = bidSide(h).includes(i) ? 'haldi' : sidesKnown(t, seat) ? 'majith' : '';
   let note = '';
   if (h.phase === 'bid') note = h.bid.says[i] === 'pass' ? 'Passed' : h.bid.says[i] || '';
   else if (t.game === 'kt' && h.trump) note = `${h.pts[i]} pts`;
-  else if (t.game === 'mk') note = `${h.tricks[i]} ${h.tricks[i] === 1 ? 'trick' : 'tricks'}`;
+  else if (t.game === 'mk') note = haath(h.tricks[i]);
+  else if (quota(t)) note = `${h.tricks[i]} of ${needOf(t, i)}`;
   if (s.auto) note = 'Bot playing';
   else if (away) note = 'Away';
   return (
@@ -410,6 +518,7 @@ function Flash({ t, seat }) {
   }, [f && f.n]);
   if (!show || !t.seats[show.seat]) return null;
   const you = show.seat === seat;
+  if (you && ['trump', 'swap'].includes(show.kind)) return null; // you just did that yourself
   const who = you ? 'You' : t.seats[show.seat].name;
   const bidder = t.hand.bid && t.hand.bid.by === seat ? 'your' : t.hand.bid && t.seats[t.hand.bid.by] ? `${t.seats[t.hand.bid.by].name}'s` : '';
   const say = {
@@ -452,6 +561,26 @@ function Flash({ t, seat }) {
       </>
     ),
     hide: () => <>{who} hid the trump card</>,
+    trump: () => (
+      <>
+        {who} made <Suit s={show.suit} /> {SUIT_NAME[show.suit]} the trump
+      </>
+    ),
+    swap: () => {
+      const other = t.seats[show.from].name;
+      const same = show.took === show.gave;
+      if (show.from === seat)
+        return same ? (
+          <>
+            {who} gave your <Chip c={show.gave} /> back
+          </>
+        ) : (
+          <>
+            {who} took your <Chip c={show.took} /> and gave you the <Chip c={show.gave} />
+          </>
+        );
+      return same ? `${who} gave ${other}'s card back` : `${who} swapped a card with ${other}`;
+    },
   }[show.kind];
   return (
     <div class="flash" role="status">
@@ -462,14 +591,14 @@ function Flash({ t, seat }) {
 
 // ---------- your hand ----------
 
-function Hand({ t, cards, can, choosing, pick, tap, hint, room }) {
+function Hand({ cards, can, choosing, pick, tap, hint, room, game, laid }) {
   const box = useRef();
   const { w } = useSize(box);
   const W = w || 360;
   const m = cards.length;
   const phone = W < 640;
   // No height to spare on a phone on its side, or on a small one with the practice coach on it.
-  const low = matchMedia(room.practice ? '(max-height: 600px)' : '(max-height: 480px) and (orientation: landscape)').matches;
+  const low = matchMedia(room.practice || laid ? '(max-height: 620px)' : '(max-height: 480px) and (orientation: landscape)').matches;
   const cw = low ? 54 : W < 480 ? (m > 18 ? 56 : 60) : W < 760 ? 70 : m > 14 ? 74 : 82;
   const ch = cw * 1.42;
   const rows = low ? (m <= 13 ? 1 : 2) : phone ? (m <= 7 ? 1 : m <= 16 ? 2 : 3) : m > 14 ? 2 : 1;
@@ -491,7 +620,7 @@ function Hand({ t, cards, can, choosing, pick, tap, hint, room }) {
           <Card
             key={c}
             c={c}
-            game={t.game}
+            game={game}
             w={cw}
             cls={`${off ? 'off' : ''} ${pick === c ? 'picked' : ''} ${choosing && !off ? 'live' : ''} ${hint === c && choosing && pick !== c ? 'hint' : ''}`}
             style={{ transform: `translate(${x}px, ${pick === c ? y - lift : y}px)` }}
@@ -515,12 +644,12 @@ function useSlow(t) {
     setSlow(false);
     const x = setTimeout(() => setSlow(true), SLOW / (window.PATTA_SPEED || 1));
     return () => clearTimeout(x);
-  }, [h.no, h.phase, h.turn, h.past.length, h.bid && h.bid.amt]);
+  }, [h.no, h.phase, h.turn, h.past.length, h.bid && h.bid.amt, h.pull && h.pull.fan.join()]);
   return slow;
 }
 const SLOW = 45000;
 
-function Prompt({ t, seat, room, pick, put, busy, choosing }) {
+function Prompt({ t, seat, room, pick, put, busy, choosing, nudge }) {
   const h = t.hand;
   const s = t.seats[h.turn];
   const slow = useSlow(t);
@@ -543,6 +672,7 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
       );
     stats.push(`You took ${h.pts[seat]} points.`);
   }
+  if (quota(t) && h.phase === 'play') for (const x of owedLines(t, seat, []).filter((x) => /[Yy]ou/.test(x))) stats.push(x);
   if (t.game === 'mk' && h.hidden && !h.trump && h.hidden.seat === seat)
     stats.push(
       <>
@@ -573,13 +703,55 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
         </div>
       </div>
     );
-  if (h.phase === 'bid' && h.turn === seat) return <BidBox key={h.no + '-' + h.bid.amt} t={t} room={room} busy={busy} />;
-  if (h.phase === 'call' && h.turn === seat) return null; // the call panel says it all, and needs the room
+  const loud = `prompt yours n${nudge}`;
+  if (h.phase === 'bid' && h.turn === seat) return <BidBox key={h.no + '-' + h.bid.amt} t={t} room={room} busy={busy} cls={loud} />;
+  if (['call', 'trump', 'pull', 'settle'].includes(h.phase) && h.turn === seat) return null; // the panel says it all, and needs the room
+  if (h.phase === 'give' && h.turn === seat) {
+    const got = h.pull.card;
+    const who = t.seats[h.pull.from].name;
+    return (
+      <div class={loud}>
+        <p>
+          <strong>
+            You got <Chip c={got} />
+          </strong>{' '}
+          {pick ? `Keep it, and ${who} gets this one.` : `To keep it, tap the card ${who} gets instead.`}
+        </p>
+        <div class="acts">
+          <button type="button" class="btn main" disabled={busy} onClick={() => put(pick || got)}>
+            {pick ? 'Give' : 'Give back'} <Chip c={pick || got} />
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (h.pull && h.pull.from === seat && (h.phase === 'pull' || h.phase === 'give')) {
+    const who = t.seats[h.pull.by].name;
+    return (
+      <div class="prompt">
+        <p>
+          {h.phase === 'pull' ? (
+            <>
+              <strong>{who} is picking one of your cards</strong> {who} sees the backs, in this order.
+            </>
+          ) : (
+            <>
+              <strong>
+                {who} got your <Chip c={h.pull.card} />
+              </strong>{' '}
+              They can keep it and give you another, or give it back.
+            </>
+          )}
+        </p>
+        <Cover {...{ t, room, busy, slow }} />
+      </div>
+    );
+  }
 
   if (choosing) {
     const led = ledSuit(t);
     const open = canOpen(t, seat);
-    const out = led && !legal(t, seat).every((c) => suit(c) === led || (t.opts.top3 && face(c) === '3S'));
+    const out = led && !legal(t, seat).every((c) => suitOf(c, rulesOf(t)) === led);
     let line;
     if (h.phase === 'hide') line = 'Pick a card to hide. Its suit is the trump.';
     else if (!led) line = 'You lead. Play any card.';
@@ -588,9 +760,9 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
     else if (out) line = t.game === 'mk' && !h.trump ? `No ${SUIT_NAME[led]}. The card you play sets the trump.` : `No ${SUIT_NAME[led]}. Play any card.`;
     else line = `Follow ${SUIT_NAME[led]}.`;
     return (
-      <div class="prompt yours">
+      <div class={loud}>
         <p>
-          <strong>Your turn</strong> {line}
+          <strong>Your turn</strong> {!room.practice && line}
         </p>
         <div class="acts">
           {open && !pick && (
@@ -623,24 +795,41 @@ function Prompt({ t, seat, room, pick, put, busy, choosing }) {
   }
   if (!s) return <div class="prompt" />;
 
-  const human = !s.bot && !s.auto;
-  const away = human && !room.online(s.id);
-  const doing = { bid: 'is bidding', call: 'is picking the trump and a bheru', hide: 'is hiding the trump card', play: 'to play' }[h.phase];
+  const away = !s.bot && !s.auto && !room.online(s.id);
+  const doing = {
+    bid: 'is bidding',
+    call: 'is picking the trump and a bheru',
+    hide: 'is hiding the trump card',
+    trump: 'is picking the trump',
+    pull: () => `is picking a card from ${t.seats[h.pull.from].name}`,
+    give: () => `is deciding what to give ${t.seats[h.pull.from].name}`,
+    settle: () => `is ${haath(needOf(t, h.turn) - h.tricks[h.turn])} short, and choosing how to settle`,
+    play: 'to play',
+  }[h.phase];
   return (
     <div class="prompt">
       <p>
         <strong>
-          {s.name} {away ? 'has dropped off' : doing}
+          {s.name} {away ? 'has dropped off' : typeof doing === 'function' ? doing() : doing}
         </strong>{' '}
         {away ? 'They keep their seat and can come back any time.' : aside}
       </p>
-      {(away || (slow && human && !room.practice)) && (
-        <div class="acts">
-          <button type="button" class="btn" disabled={busy} onClick={() => room.act({ type: 'auto', seat: h.turn, on: true, idle: !away })}>
-            Let a bot play for them
-          </button>
-        </div>
-      )}
+      <Cover {...{ t, room, busy, slow }} />
+    </div>
+  );
+}
+
+// When whoever is on turn has dropped off, or hasn't moved for a while.
+function Cover({ t, room, busy, slow }) {
+  const s = t.seats[t.hand.turn];
+  if (s.bot || s.auto || room.practice) return null;
+  const away = !room.online(s.id);
+  if (!away && !slow) return null;
+  return (
+    <div class="acts">
+      <button type="button" class="btn" disabled={busy} onClick={() => room.act({ type: 'auto', seat: t.hand.turn, on: true, idle: !away })}>
+        Let a bot play for them
+      </button>
     </div>
   );
 }
@@ -673,7 +862,7 @@ function useHold(step) {
   };
 }
 
-function BidBox({ t, room, busy }) {
+function BidBox({ t, room, busy, cls }) {
   const low = minNextBid(t);
   const top = totalPoints(t);
   const [amt, setAmt] = useState(low);
@@ -681,9 +870,9 @@ function BidBox({ t, room, busy }) {
   const less = useHold(() => setAmt((x) => Math.max(low, x - 5)));
   const more = useHold(() => setAmt((x) => Math.min(top, x + 5)));
   return (
-    <div class="prompt yours bidding">
+    <div class={`${cls} bidding`}>
       <p>
-        <strong>Your bid</strong> {forced ? 'Everyone else passed, so you have to bid.' : `How many of the ${top} points will your side take?`}
+        <strong>Your bid</strong> <span class={forced ? '' : 'extra'}>{forced ? 'Everyone else passed, so you have to bid.' : `How many of the ${top} points will your side take?`}</span>
       </p>
       <div class="acts">
         <button type="button" class="btn" disabled={busy || forced} onClick={() => room.act({ type: 'pass' })}>
@@ -707,7 +896,7 @@ function BidBox({ t, room, busy }) {
 }
 
 // With two decks a called card also says which copy finds the bheru.
-const nth = (t, c, second = []) => (decksFor(t.seats.length, t.opts) > 1 ? (second.includes(c) ? '2nd' : '1st') : null);
+const nth = (t, c, second = []) => (decksOf(t) > 1 ? (second.includes(c) ? '2nd' : '1st') : null);
 
 function CallBox({ t, seat, room, busy }) {
   const mine = t.hand.hands[seat];
@@ -722,7 +911,7 @@ function CallBox({ t, seat, room, busy }) {
   const ranks = [...new Set(deck.filter((c) => suit(c) === from).map(face))].reverse();
   const count = (list, f) => list.filter((c) => face(c) === f).length;
   const left = want - calls.length;
-  const twins = decksFor(t.seats.length, t.opts) > 1;
+  const twins = decksOf(t) > 1;
   // On a short screen this covers the score strip too, all of it. If that still isn't
   // enough the choices scroll, and the last one comes into view when it's time for it.
   const choices = useRef(null);
@@ -819,14 +1008,15 @@ function CallBox({ t, seat, room, busy }) {
   );
 }
 
-function Watching({ t, room }) {
-  const free = t.seats.map((s, i) => ({ s, i })).filter(({ s }) => s.bot || s.auto);
+function Watching({ t, room, own }) {
+  const free = t.seats.map((s, i) => ({ s, i })).filter(({ s }) => s.bot || s.auto || !room.online(s.id));
   return (
     <div class="mine">
+      {own}
       <div class="prompt">
         <p>
           <strong>You're watching</strong>{' '}
-          {free.length ? 'Take over a seat to play this hand, or wait for the lobby.' : 'You get a seat when someone leaves.'}
+          {t.seats.some((s) => s.bot) ? "Take over now, or you're in from the next hand." : free.length ? 'You can take over for someone who is away.' : 'You get a seat when someone leaves.'}
         </p>
         <div class="acts">
           {free.map(({ s, i }) => (

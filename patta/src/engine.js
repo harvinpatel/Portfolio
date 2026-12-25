@@ -1,17 +1,23 @@
-// Rules for Kali Teeri and Mindi Kot.
+// Rules for Kali Teeri, Mindi Kot, Do Teen Paanch (2-3-5) and Satti Atthi (7-8).
 // Pure functions only: no screen, no network, no timers. A table is plain JSON.
 // apply(table, by, action) returns a new table, or throws an Error whose
 // message can be shown to the player as it is.
 //
-// Seats are numbered from 0 and play runs to the right. A partner is a bheru.
+// Seats are numbered from 0 and play runs to the right. On the screen a partner is a
+// bheru and a trick is a haath.
 
-import { SUITS, SUIT_NAME, allowed, best, deckFor, face, points, power, sortHand, suit, suitOf, sum } from './cards.js';
+import { SUITS, SUIT_NAME, THIRTY, allowed, best, deckFor, face, points, power, sortHand, suit, suitOf, sum } from './cards.js';
+import { debts, needOf, openCards, quota, reviewTricks } from './quota.js';
 import { review } from './review.js';
+
+export { debts, needOf, openCards, quota };
 
 export const MAX_SEATS = 8;
 export const GAMES = {
   kt: { name: 'Kali Teeri', sizes: [4, 5, 6, 7, 8] },
   mk: { name: 'Mindi Kot', sizes: [4, 6, 8] },
+  dt: { name: 'Do Teen Paanch', short: '2-3-5', sizes: [3] },
+  sa: { name: 'Satti Atthi', short: '7-8', sizes: [2] },
 };
 
 const fail = (why) => {
@@ -47,7 +53,7 @@ export function newTable(game = 'kt') {
   return {
     phase: 'lobby', // lobby, play, over
     game,
-    opts: { decks: 1, minBid: 150, top3: false, mates: 0, sir: 'cut' },
+    opts: { decks: 1, minBid: 150, top3: false, mates: 0, sir: 'cut', top7: true, piles: true },
     seats: [], // { id, name, bot, auto }
     wait: [], // people watching: { id, name }
     match: null, // running score
@@ -57,10 +63,11 @@ export function newTable(game = 'kt') {
 
 // One deck for up to six players, two for seven or eight. Two is a choice below that.
 export const decksFor = (n, opts) => (n > 6 || opts.decks === 2 ? 2 : 1);
-export const deckOf = (t) => deckFor(t.seats.length, decksFor(t.seats.length, t.opts));
-export const totalPoints = (t) => 250 * decksFor(t.seats.length, t.opts);
-export const lowestBid = (t) => t.opts.minBid * decksFor(t.seats.length, t.opts);
-export const tensToWin = (t) => 2 * decksFor(t.seats.length, t.opts) + 1;
+export const decksOf = (t) => (quota(t) ? 1 : decksFor(t.seats.length, t.opts));
+export const deckOf = (t) => (quota(t) ? THIRTY : deckFor(t.seats.length, decksOf(t)));
+export const totalPoints = (t) => 250 * decksOf(t);
+export const lowestBid = (t) => t.opts.minBid * decksOf(t);
+export const tensToWin = (t) => 2 * decksOf(t) + 1;
 
 export const maxMates = (n) => ({ 4: 1, 5: 2, 6: 2, 7: 3, 8: 3 })[n] || 1;
 export const matesFor = (n, opts) => {
@@ -68,7 +75,16 @@ export const matesFor = (n, opts) => {
   return opts.mates ? Math.min(opts.mates, maxMates(n)) : usual;
 };
 
-export const canDeal = (t) => GAMES[t.game].sizes.includes(t.seats.length);
+// 2-3-5 and 7-8 only have so many chairs. With more people than that at the table,
+// the first ones in the list play and the others watch. Bots make way for people.
+const most = (t) => GAMES[t.game].sizes[GAMES[t.game].sizes.length - 1];
+export const canDeal = (t) => GAMES[t.game].sizes.includes(t.seats.length) || (quota(t) && t.seats.length > most(t));
+export function whoPlays(t) {
+  const people = t.seats.filter((s) => !s.bot);
+  const bots = t.seats.filter((s) => s.bot);
+  const chosen = [...people, ...bots].slice(0, most(t));
+  return t.seats.map((s) => chosen.includes(s));
+}
 export const nextSeat = (t, s) => (s + 1) % t.seats.length;
 export const minNextBid = (t) => (t.hand.bid.amt ? t.hand.bid.amt + 5 : lowestBid(t));
 export const mustBid = (t) => t.hand.bid.out.filter((x) => !x).length === 1 && !t.hand.bid.amt;
@@ -77,13 +93,27 @@ const BOT_NAMES = ['Popat', 'Champak', 'Chhagan', 'Magan', 'Jetha', 'Bhikhu', 'R
 // Counts by character, so an emoji is never cut in half.
 const cut = (s, n) => Array.from(s).filter((c) => !/^[\ud800-\udfff]$/.test(c)).slice(0, n).join('');
 // Two people called Meet become Meet and Meet 2. Bots keep whatever name they took over.
+const tidy = (typed) => cut(String(typed || '').replace(/\s+/g, ' ').trim(), 14).trim() || 'Player';
 function nameFor(t, id, typed) {
-  const name = cut(String(typed || '').replace(/\s+/g, ' ').trim(), 14).trim() || 'Player';
+  const name = tidy(typed);
   const taken = [...t.seats.filter((s) => !s.bot), ...t.wait].filter((p) => p.id !== id).map((p) => p.name.toLowerCase());
   let x = name;
   for (let i = 2; taken.includes(x.toLowerCase()); i++) x = `${cut(name, 12).trim()} ${i}`;
   return x;
 }
+
+// The chair somebody left behind. A bot is keeping it for them, or they were playing
+// on another phone or in another browser, which has gone quiet since.
+const plain = (name) => tidy(name).toLowerCase().replace(/ \d+$/, '');
+function oldSeat(t, by, typed) {
+  const own = t.seats.findIndex((s) => s.bot && s.was === by.id);
+  if (own >= 0) return own;
+  const empty = (s) => (s.bot ? !!s.was : (by.away || []).includes(s.id));
+  return t.seats.findIndex((s) => empty(s) && plain(s.name) === plain(typed));
+}
+// A bot takes over, keeps the name, and remembers whose chair it is.
+const standIn = (s) => ({ id: 'bot-' + newId(), name: s.name, bot: true, auto: false, was: s.bot ? s.was : s.id });
+const waiting = (t, by) => t.wait.some((w) => w.id === by.id);
 
 function botName(t) {
   const used = t.seats.map((s) => s.name.toLowerCase());
@@ -93,13 +123,14 @@ const freshBot = (t) => ({ id: 'bot-' + newId(), name: botName(t), bot: true, au
 
 // ---------- play helpers ----------
 
-export const rulesOf = (t) => ({ trump: t.hand.trump, top3: t.game === 'kt' && t.opts.top3 });
+export const topCards = (t) => (quota(t) ? (t.opts.top7 === false ? [] : ['7H', '7S']) : t.game === 'kt' && t.opts.top3 ? ['3S'] : []);
+export const rulesOf = (t) => ({ trump: t.hand.trump, top: topCards(t) });
 export const ledSuit = (t) => (t.hand.trick.plays.length ? suitOf(t.hand.trick.plays[0].card, rulesOf(t)) : null);
 
 export function legal(t, seat) {
   const h = t.hand;
   if (!h || h.phase !== 'play' || h.turn !== seat) return [];
-  return allowed(h.hands[seat], ledSuit(t), rulesOf(t), h.trick.opener === seat);
+  return allowed(openCards(h, seat), ledSuit(t), rulesOf(t), h.trick.opener === seat);
 }
 
 // Bandh sir: a player who can't follow suit may ask to see the hidden trump.
@@ -211,7 +242,7 @@ function deal(t, dealer) {
   const h = {
     no: (t.hand ? t.hand.no : 0) + 1,
     dealer,
-    phase: 'play', // hide, bid, call, play, trick, done
+    phase: 'play', // hide, bid, call, trump, pull, give, play, trick, settle, done
     turn: first,
     hands: Array.from({ length: n }, (_, i) => sortHand(deck.filter((_, k) => k % n === i))),
     trump: null,
@@ -231,14 +262,60 @@ function deal(t, dealer) {
     h.second = []; // the ones where the 2nd copy played finds the bheru, not the 1st
     h.found = {}; // called card: the seat it made a bheru
     h.shown = []; // bheru everyone knows about, in the order they showed
-  } else if (t.opts.sir === 'bandh') h.phase = 'hide';
+  } else if (quota(t)) dealFive(t, h, deck);
+  else if (t.opts.sir === 'bandh') h.phase = 'hide';
   t.hand = h;
 }
+
+// ---------- 2-3-5 and 7-8: dealing, picking cards, settling up ----------
+
+// Five cards each. The trump is picked from those, and then the rest go round.
+function dealFive(t, h, deck) {
+  const n = t.seats.length;
+  const each = deck.length / n;
+  const m = t.match;
+  const turn = (s) => (s - h.dealer - 1 + n) % n; // the one who picks the trump first, the dealer last
+  h.phase = 'trump';
+  h.hands = h.hands.map((_, i) => sortHand(deck.slice(i * each, i * each + 5), topCards(t)));
+  h.rest = h.hands.map((_, i) => deck.slice(i * each + 5, (i + 1) * each));
+  h.piles = null;
+  h.owed = m.pulls; // cards that were promised after the last hand: { by, from, n }
+  h.queue = copy(m.pulls).sort((a, b) => turn(a.by) - turn(b.by) || turn(b.from) - turn(a.from));
+  h.pull = null; // the one being picked: { by, from, fan, card }
+  m.pulls = [];
+}
+function dealRest(t) {
+  const h = t.hand;
+  if (t.game === 'sa' && t.opts.piles !== false) {
+    // five face down in front of each player, and five face up on top of them
+    h.piles = h.rest.map((r) => r.slice(0, 5).map((down, i) => [r[i + 5], down]));
+    h.under = Object.fromEntries(h.piles.flat().map(([up, down]) => [down, up]));
+  } else h.hands = h.hands.map((x, i) => sortHand([...x, ...h.rest[i]], topCards(t)));
+  h.rest = null;
+}
+function nextPull(t) {
+  const h = t.hand;
+  const p = h.queue[0];
+  h.pull = p ? { by: p.by, from: p.from, fan: shuffled(h.hands[p.from]), card: null } : null;
+  h.phase = p ? 'pull' : 'play';
+  h.turn = p ? p.by : nextSeat(t, h.dealer);
+}
+// Anyone who fell short this time, and still owes something once old debts are
+// counted, says how they want to settle. Then the hand is over.
+function nextToSettle(t) {
+  const h = t.hand;
+  const due = t.match.due;
+  h.short = h.short.filter((s) => due[s] < 0);
+  if (!h.short.length) return close(t);
+  h.phase = 'settle';
+  h.turn = h.short[0];
+}
+export const owedBy = (t, seat) => debts(t.match.due).filter((d) => d.from === seat);
 
 function nextDealer(t) {
   const h = t.hand;
   const n = t.seats.length;
-  if (t.game === 'kt') return (h.dealer + 1) % n;
+  if (t.game !== 'mk') return (h.dealer + 1) % n;
   const r = h.result;
   if (r.team === null) return h.dealer; // a draw is dealt again
   if (r.team === h.dealer % 2) return (h.dealer + 1) % n; // dealer's side won: deal moves on
@@ -261,8 +338,15 @@ export function teamTally(t) {
 function finish(t) {
   const h = t.hand;
   const m = t.match;
-  h.phase = 'done';
-  h.turn = -1;
+  if (quota(t)) {
+    const need = t.seats.map((_, i) => needOf(t, i));
+    const diff = h.tricks.map((x, i) => x - need[i]);
+    m.scores = m.scores.map((x, i) => x + diff[i]);
+    m.due = m.due.map((x, i) => x + diff[i]);
+    h.result = { need, diff };
+    h.short = t.seats.map((_, i) => (h.dealer + 1 + i) % t.seats.length).filter((i) => diff[i] < 0);
+    return nextToSettle(t);
+  }
   if (t.game === 'kt') {
     const side = bidSide(h);
     const got = sum(side.map((s) => h.pts[s]));
@@ -285,7 +369,15 @@ function finish(t) {
     h.result = { team, tens, tricks, kot, sweep };
     m.log.push({ team, tens, tricks });
   }
-  h.review = review(t);
+  close(t);
+}
+function close(t) {
+  const h = t.hand;
+  const m = t.match;
+  h.phase = 'done';
+  h.turn = -1;
+  if (quota(t)) m.log.push({ took: [...h.tricks], need: h.result.need, cards: m.pulls.map((p) => [p.by, p.from, p.n]) });
+  h.review = quota(t) ? reviewTricks(t, rulesOf(t)) : review(t, rulesOf(t));
   for (const r of h.review) m.slips[r.seat] += r.cost;
 }
 
@@ -297,14 +389,21 @@ const lastBot = (t) => t.seats.map((s) => s.bot).lastIndexOf(true);
 
 const ACTIONS = {
   // people
-  // Everyone queues. In the lobby whoever is in the queue sits down while there's room.
+  // Whoever comes back gets their own chair. Everyone else queues. In the lobby the
+  // queue sits down while there's room, and between hands it takes over from bots.
   join(t, seat, a, by) {
-    const name = nameFor(t, by.id, a.name);
     if (seat >= 0) {
-      t.seats[seat].name = name;
+      t.seats[seat].name = nameFor(t, by.id, a.name);
       t.seats[seat].auto = false;
       return;
     }
+    const old = oldSeat(t, by, a.name);
+    if (old >= 0) {
+      t.seats[old] = { id: by.id, name: t.seats[old].name, bot: false, auto: false };
+      t.wait = t.wait.filter((w) => w.id !== by.id);
+      return;
+    }
+    const name = nameFor(t, by.id, a.name);
     const w = t.wait.find((x) => x.id === by.id);
     if (w) w.name = name;
     else t.wait.push({ id: by.id, name });
@@ -316,7 +415,7 @@ const ACTIONS = {
     if (t.phase === 'lobby') {
       t.seats.splice(seat, 1);
       seatWaiting(t);
-    } else t.seats[seat] = { id: 'bot-' + newId(), name: t.seats[seat].name, bot: true, auto: false };
+    } else t.seats[seat] = standIn(t.seats[seat]);
   },
   // By id: the seats may have moved up since the button was drawn.
   remove(t, seat, a, by) {
@@ -326,14 +425,14 @@ const ACTIONS = {
     if (t.phase === 'lobby') {
       t.seats.splice(i, 1);
       seatWaiting(t);
-    } else t.seats[i] = { id: 'bot-' + newId(), name: t.seats[i].name, bot: true, auto: false };
+    } else t.seats[i] = standIn(t.seats[i]);
   },
-  // Someone watching takes over a bot's chair, or the chair of a player who dropped.
+  // Someone watching takes over a bot's chair, or the chair of a player who isn't here.
   take(t, seat, a, by) {
     const w = t.wait.find((x) => x.id === by.id) || fail('Join the table first');
     const s = t.seats[a.seat] || fail('That seat is empty');
-    if (!s.bot && !s.auto) fail('Someone is sitting there');
-    t.seats[a.seat] = { id: by.id, name: w.name, bot: false, auto: false };
+    if (!s.bot && !s.auto && !(by.away || []).includes(s.id)) fail('Someone is sitting there');
+    t.seats[a.seat] = { id: by.id, name: plain(s.name) === plain(w.name) ? s.name : w.name, bot: false, auto: false };
     t.wait = t.wait.filter((x) => x.id !== by.id);
   },
   // A bot plays for someone who dropped, until their phone is back. With `idle` the
@@ -375,6 +474,7 @@ const ACTIONS = {
     inLobby(t);
     if (!GAMES[a.game]) fail('Pick a game');
     t.game = a.game;
+    while (quota(t) && t.seats.length > most(t) && lastBot(t) >= 0) t.seats.splice(lastBot(t), 1); // spare bots go
   },
   opts(t, seat, a, by) {
     boss(by);
@@ -385,6 +485,8 @@ const ACTIONS = {
     if ('top3' in o) t.opts.top3 = !!o.top3;
     if ([0, 1, 2, 3].includes(o.mates)) t.opts.mates = o.mates;
     if (['cut', 'bandh'].includes(o.sir)) t.opts.sir = o.sir;
+    if ('top7' in o) t.opts.top7 = !!o.top7;
+    if ('piles' in o) t.opts.piles = !!o.piles;
   },
   // Two people often tap one of these four at the same moment. The second tap
   // finds it done already, and does nothing.
@@ -393,28 +495,45 @@ const ACTIONS = {
     if (t.phase === 'play') return;
     inLobby(t);
     if (!canDeal(t)) fail(`${GAMES[t.game].name} can't be dealt to ${t.seats.length} players`);
+    if (t.seats.length > most(t)) {
+      const plays = whoPlays(t);
+      t.wait.unshift(...t.seats.filter((s, i) => !plays[i] && !s.bot).map(({ id, name }) => ({ id, name })));
+      t.seats = t.seats.filter((_, i) => plays[i]);
+    }
     const n = t.seats.length;
     const zero = () => Array(n).fill(0);
     t.phase = 'play';
     t.hand = null;
-    t.match = { id: newId(), scores: zero(), wins: [0, 0], kots: [0, 0], slips: zero(), log: [] };
+    t.match = { id: newId(), scores: zero(), wins: [0, 0], kots: [0, 0], slips: zero(), log: [], due: zero(), pulls: [] };
     deal(t, pick(n));
   },
-  again(t, seat) {
-    if (seat < 0) fail('Only players can deal');
+  // Anyone here can deal, so nobody sits looking at the scoreboard with nothing to tap.
+  again(t, seat, a, by) {
+    if (seat < 0 && !waiting(t, by)) fail('Only players can deal');
     if (t.phase !== 'play' || !t.hand || t.hand.phase !== 'done') return;
+    if (seat >= 0) t.seats[seat].auto = false; // they're clearly back
+    relieveBots(t);
     deal(t, nextDealer(t));
   },
   // Stop here and show the final points. A hand that isn't finished doesn't count.
   end(t, seat, a, by) {
     boss(by);
     if (t.phase !== 'play') return;
+    if (quota(t)) {
+      if (t.hand.phase === 'settle') close(t); // whatever isn't settled stays owed
+      const m = t.match;
+      for (const p of t.hand.phase === 'done' ? m.pulls : t.hand.owed) {
+        m.due[p.by] += p.n; // there is no next hand to pick a card from
+        m.due[p.from] -= p.n;
+      }
+      m.pulls = [];
+    }
     t.phase = t.match.log.length ? 'over' : 'lobby';
     t.hand = null;
     if (t.phase === 'lobby') backToLobby(t);
   },
   lobby(t, seat, a, by) {
-    boss(by);
+    if (seat < 0 && !waiting(t, by)) boss(by);
     if (t.phase !== 'over') return;
     backToLobby(t);
   },
@@ -473,11 +592,58 @@ const ACTIONS = {
     openHidden(t, seat);
   },
 
-  // both games
+  // 2-3-5 and 7-8
+  trump(t, seat, a) {
+    const h = need(t, null, 'trump', seat);
+    if (!SUITS.includes(a.suit)) fail('Pick a trump suit');
+    h.trump = a.suit;
+    dealRest(t);
+    flash(h, 'trump', { seat, suit: a.suit });
+    nextPull(t);
+  },
+  // One of the cards someone was short on last time, picked blind.
+  pull(t, seat, a) {
+    const h = need(t, null, 'pull', seat);
+    const { from, fan } = h.pull;
+    const card = fan[a.i] || fail('Pick one of the cards');
+    h.pull.card = card;
+    h.hands[from] = h.hands[from].filter((c) => c !== card);
+    h.phase = 'give';
+  },
+  // Then something goes back: a card of their own, or that same one.
+  give(t, seat, a) {
+    const h = need(t, null, 'give', seat);
+    const { from, card } = h.pull;
+    if (a.card !== card && !h.hands[seat].includes(a.card)) fail('That card is not in your hand');
+    const first = topCards(t);
+    if (a.card !== card) h.hands[seat] = sortHand([...h.hands[seat].filter((c) => c !== a.card), card], first);
+    h.hands[from] = sortHand([...h.hands[from], a.card], first);
+    flash(h, 'swap', { seat, from, took: card, gave: a.card });
+    if (!--h.queue[0].n) h.queue.shift();
+    nextPull(t);
+  },
+  // a.cards: how many of the tricks owed to each seat to settle with a card, as
+  // [seat, how many]. The rest are owed.
+  settle(t, seat, a) {
+    const h = need(t, null, 'settle', seat);
+    const m = t.match;
+    const asked = Object.fromEntries((a.cards || []).map(([to, n]) => [to, Math.floor(Number(n)) || 0]));
+    for (const { to, n } of owedBy(t, seat)) {
+      const k = Math.max(0, Math.min(n, asked[to] || 0));
+      if (!k) continue;
+      m.pulls.push({ by: to, from: seat, n: k });
+      m.due[seat] += k;
+      m.due[to] -= k;
+    }
+    h.short = h.short.filter((s) => s !== seat);
+    nextToSettle(t);
+  },
+
+  // every game
   play(t, seat, a) {
     const h = need(t, null, 'play', seat);
     const led = ledSuit(t);
-    if (!h.hands[seat].includes(a.card)) fail('That card is not in your hand');
+    if (!openCards(h, seat).includes(a.card)) fail('That card is not in your hand');
     if (!legal(t, seat).includes(a.card))
       fail(h.trick.opener === seat ? 'You asked for the trump, so play one' : `Follow suit: play ${SUIT_NAME[led]}`);
     if (t.game === 'mk' && !h.trump && !h.hidden && led && suit(a.card) !== led) {
@@ -486,6 +652,7 @@ const ACTIONS = {
       flash(h, 'cut', { seat, suit: h.trump });
     }
     h.hands[seat] = h.hands[seat].filter((c) => c !== a.card);
+    if (h.piles) for (const p of h.piles[seat]) if (p[0] === a.card) p[0] = null;
     h.trick.plays.push({ seat, card: a.card, trump: !!h.trump && suitOf(a.card, rulesOf(t)) === h.trump });
     const f = face(a.card);
     if (t.game === 'kt' && h.calls.includes(f) && h.found[f] === undefined) {
@@ -516,6 +683,8 @@ const ACTIONS = {
     h.last = h.trick;
     h.trick = { plays: [] };
     h.phase = 'play';
+    // 7-8: now that both have played, the cards underneath turn over
+    if (h.piles) for (const p of h.piles.flat()) if (!p[0]) p.push(p.shift());
     if (h.past.length * t.seats.length === deckOf(t).length) finish(t);
     else setTurn(t, w);
   },
@@ -526,7 +695,22 @@ function backToLobby(t) {
   t.hand = null;
   t.match = null;
   t.seats.forEach((s) => (s.auto = false));
+  const watched = t.wait.map((w) => w.id);
   seatWaiting(t);
+  // In 2-3-5 and 7-8 the first ones in the list play, so whoever sat out goes first.
+  if (quota(t)) t.seats = [...t.seats.filter((s) => watched.includes(s.id)), ...t.seats.filter((s) => !watched.includes(s.id))];
+}
+
+// Between hands whoever is waiting takes over from a bot, score and all. The chairs
+// people have left are the last to go, in case they come back.
+function relieveBots(t) {
+  while (t.wait.length) {
+    let i = t.seats.map((s) => s.bot && !s.was).lastIndexOf(true);
+    if (i < 0) i = lastBot(t);
+    if (i < 0) return;
+    const { id, name } = t.wait.shift();
+    t.seats[i] = { id, name, bot: false, auto: false };
+  }
 }
 
 function seatWaiting(t) {

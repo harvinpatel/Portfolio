@@ -20,11 +20,11 @@ export const Suit = ({ s, cls = '' }) => (
 const LONG = { A: 'Ace', K: 'King', Q: 'Queen', J: 'Jack', T: '10' };
 export const cardName = (c) => `${LONG[c[0]] || c[0]} of ${SUIT_NAME[suit(c)]}`;
 
-// A card named inside a sentence or a button.
 // The first letter of a name as people see it, whether that's H, હા or an emoji.
 export const initial = (name) =>
   (typeof Intl !== 'undefined' && Intl.Segmenter ? [...new Intl.Segmenter().segment(name)][0].segment : Array.from(name)[0]).toUpperCase();
 
+// A card named inside a sentence or a button.
 export const Chip = ({ c, nth, cls = '' }) => (
   <span class={`chip ${cls}`} role="img" aria-label={nth ? `${nth} ${cardName(c)}` : cardName(c)}>
     {nth && <i>{nth}</i>}
@@ -35,7 +35,7 @@ export const Chip = ({ c, nth, cls = '' }) => (
 
 // Kali Teeri cards carry one dot for every five points, the same dots as the ring.
 export function Card({ c, game, w, cls = '', style, onClick, label, disabled }) {
-  const star = game === 'kt' && face(c) === '3S';
+  const star = game === 'kt' ? face(c) === '3S' : game === 'q7' && (c === '7H' || c === '7S');
   const ten = game === 'mk' && c[0] === 'T';
   const dots = game === 'kt' ? points(c) / 5 : 0;
   const inside = [
@@ -67,6 +67,14 @@ export function Card({ c, game, w, cls = '', style, onClick, label, disabled }) 
     </div>
   );
 }
+
+// The back of a card, tie-dyed like the cloth.
+export const Back = ({ w, onClick, label }) =>
+  onClick ? (
+    <button type="button" class="card back" style={{ '--w': w + 'px' }} onClick={onClick} aria-label={label} />
+  ) : (
+    <div class="card back" style={{ '--w': w + 'px' }} aria-hidden="true" />
+  );
 
 // ---------- the ring ----------
 
@@ -234,11 +242,17 @@ function note(freq, at, len, vol, type = 'sine') {
   o.stop(ctx.currentTime + at + len + 0.02);
 }
 export function play(kind) {
-  if (!ctx || ctx.state !== 'running' || !soundOn() || document.hidden) return;
+  if (!ctx || !soundOn() || document.hidden) return;
+  // Phones put sound to sleep when the screen locks or a call comes in. Wake it first.
+  if (ctx.state !== 'running') return void ctx.resume().then(() => ctx.state === 'running' && ring(kind), () => {});
+  ring(kind);
+}
+function ring(kind) {
   if (kind === 'card') note(190, 0, 0.07, 0.16, 'triangle');
   if (kind === 'turn') {
-    note(587, 0, 0.16, 0.12);
-    note(784, 0.12, 0.24, 0.12);
+    note(988, 0, 0.13, 0.34, 'triangle');
+    note(1319, 0.15, 0.26, 0.38, 'triangle');
   }
+  if (kind === 'nudge') [0, 0.16, 0.32].forEach((at) => note(1319, at, 0.12, 0.42, 'triangle'));
   if (kind === 'win') [523, 659, 784, 1047].forEach((f, i) => note(f, i * 0.09, 0.3, 0.1));
 }

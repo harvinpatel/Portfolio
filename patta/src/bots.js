@@ -3,7 +3,8 @@
 // cards on the table, and any bheru who has already shown.
 
 import { SUITS, best, face, points, rank, suit, suitOf } from './cards.js';
-import { canOpen, decksFor, holdsCall, legal, matesFor, minNextBid, mustBid, rulesOf, totalPoints, winning, wouldWin } from './engine.js';
+import { canOpen, decksFor, holdsCall, legal, matesFor, minNextBid, mustBid, needOf, owedBy, quota, rulesOf, totalPoints, winning, wouldWin } from './engine.js';
+import { thinkCard, thinkGive, thinkTrump } from './think.js';
 
 const TRICK_PAUSE = 2100;
 
@@ -14,16 +15,30 @@ export function autoStep(t) {
   if (h.phase === 'trick') return { wait: TRICK_PAUSE, by: { seat: -1 }, action: { type: 'collect' } };
   const s = t.seats[h.turn];
   if (h.phase === 'done' || !s || (!s.bot && !s.auto)) return null;
-  return { wait: h.phase === 'call' ? 1600 : 1000, by: { seat: h.turn }, action: botMove(t, h.turn) };
+  return { wait: PAUSE[h.phase] || 1000, by: { seat: h.turn }, action: botMove(t, h.turn) };
 }
+const PAUSE = { call: 1600, trump: 1500, pull: 1500, give: 1700, settle: 1500 };
 
 export function botMove(t, seat) {
   const h = t.hand;
   if (h.phase === 'bid') return bid(t, seat);
   if (h.phase === 'call') return call(t, seat);
   if (h.phase === 'hide') return { type: 'hide', card: hideCard(h.hands[seat]) };
+  if (h.phase === 'trump') return { type: 'trump', suit: thinkTrump(t, seat) };
+  if (h.phase === 'pull') return { type: 'pull', i: Math.floor(Math.random() * h.pull.fan.length) };
+  if (h.phase === 'give') return { type: 'give', card: thinkGive(t, seat) };
+  if (h.phase === 'settle') return settle(t, seat);
+  if (quota(t)) return { type: 'play', card: thinkCard(t, seat) };
   if (canOpen(t, seat) && wantsTrump(t, seat)) return { type: 'open' };
   return { type: 'play', card: card(t, seat) };
+}
+
+// One extra trick is easier to find when the next target is a small one.
+function settle(t, seat) {
+  const n = t.seats.length;
+  const next = needOf(t, seat, (t.hand.dealer + 1) % n);
+  const owe = n === 3 ? next < 5 : next < 8;
+  return { type: 'settle', cards: owe ? [] : owedBy(t, seat).map((d) => [d.to, d.n]) };
 }
 
 // ---------- Kali Teeri: bidding ----------

@@ -14,8 +14,14 @@ export const rankLabel = (c) => (c[0] === 'T' ? '10' : c[0]);
 export const points = (c) => (face(c) === '3S' ? 30 : 'AKQJT'.includes(c[0]) ? 10 : c[0] === '5' ? 5 : 0);
 export const sum = (list) => list.reduce((a, b) => a + b, 0);
 
-export const sortHand = (cards) =>
-  [...cards].sort((a, b) => SUITS.indexOf(suit(a)) - SUITS.indexOf(suit(b)) || rank(b) - rank(a) || a.length - b.length);
+// Suit by suit, high to low. Cards named in `first` go in front, in that order.
+export const sortHand = (cards, first = []) => {
+  const at = (c) => (first.includes(face(c)) ? first.indexOf(face(c)) : first.length);
+  return [...cards].sort((a, b) => at(a) - at(b) || SUITS.indexOf(suit(a)) - SUITS.indexOf(suit(b)) || rank(b) - rank(a) || a.length - b.length);
+};
+
+// For 2-3-5 and 7-8: eights and up, and the sevens of hearts and spades.
+export const THIRTY = SUITS.flatMap((s) => [...'789TJQKA'].map((r) => r + s)).filter((c) => c !== '7C' && c !== '7D');
 
 // Twos come out, clubs first, until everyone gets the same number of cards.
 export function deckFor(n, decks = 1) {
@@ -27,13 +33,14 @@ export function deckFor(n, decks = 1) {
 }
 
 // ---------- who takes a trick ----------
-// x: { trump, top3 }. With top3 on, the 3 of spades belongs to the trump suit,
-// whatever that is, and is the highest card in it.
+// x: { trump, top }. The cards in `top` belong to the trump suit, whatever that is,
+// and beat everything else in it, the first one most of all. It's the 3 of spades in
+// one house rule of Kali Teeri, and the 7 of hearts then the 7 of spades in 2-3-5 and 7-8.
 // A play is { seat, card, trump }, where trump says it counted as one when played.
 
-const black3 = (c, x) => x.top3 && face(c) === '3S';
-export const suitOf = (c, x) => (x.trump && black3(c, x) ? x.trump : suit(c));
-const orderOf = (c, x) => (black3(c, x) ? 99 : rank(c));
+const topAt = (c, x) => (x.top ? x.top.indexOf(face(c)) : -1);
+export const suitOf = (c, x) => (x.trump && topAt(c, x) >= 0 ? x.trump : suit(c));
+const orderOf = (c, x) => (topAt(c, x) >= 0 ? 99 - topAt(c, x) : rank(c));
 
 export function power(p, led, x) {
   const s = suitOf(p.card, x);

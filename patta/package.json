@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Kali Teeri and Mindi Kot online, with room codes",
+  "description": "Kali Teeri, Mindi Kot, 2-3-5 and 7-8 online, with room codes",
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/engine.test.mjs",

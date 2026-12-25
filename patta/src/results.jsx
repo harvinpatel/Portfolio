@@ -1,8 +1,9 @@
 // End of a hand, end of a game, and the record of past games.
 import { useEffect, useState } from 'preact/hooks';
-import { GAMES } from './engine.js';
+import { GAMES, quota } from './engine.js';
 import { Chip } from './parts.jsx';
-import { cleanKey, games, handLine, headline, inWords, mail, mailLink, send, sendWaiting, slipLine, standings, turnOff, turnOn, when } from './records.js';
+import { cleanKey, debtLine, games, handLine, headline, inWords, mail, mailLink, send, sendWaiting, slipLine, standings, turnOff, turnOn, when } from './records.js';
+import { haath, owedLines, signed } from './tricks.jsx';
 
 const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 
@@ -15,18 +16,24 @@ export function Result({ t, seat, room, busy }) {
   const name = (i) => (i === seat ? 'You' : t.seats[i].name);
   let title;
   let line;
-  if (t.game === 'kt') {
+  if (quota(t)) {
+    // from where you sit, or from whoever did best if you're only watching
+    const i = seat >= 0 ? seat : r.diff.indexOf(Math.max(...r.diff));
+    const d = r.diff[i];
+    title = d > 0 ? `${name(i)} made ${d} extra` : d < 0 ? `${name(i)} fell ${-d} short` : `${name(i)} made it exactly`;
+    line = `${haath(h.tricks[i])}, target ${r.need[i]}.`;
+  } else if (t.game === 'kt') {
     const side = listNames(r.side.map(name));
     title = r.made ? `${side} made ${r.amt}` : `${side} missed ${r.amt}`;
     line = r.made ? `${r.got} points in hand, target ${r.amt}.` : `${r.got} points in hand, ${r.amt - r.got} short of the target.`;
   } else if (r.team === null) {
     title = 'A draw';
-    line = 'The same number of tens and tricks. Nobody scores.';
+    line = 'The same number of tens and haath. Nobody scores.';
   } else {
     const side = listNames(t.seats.map((_, i) => i).filter((i) => i % 2 === r.team).map(name));
     const lost = 1 - r.team;
-    title = r.sweep ? `${side} took every trick` : r.kot ? `Kot! ${side} took every ten` : `${side} won the hand`;
-    line = r.tens[0] === r.tens[1] ? `${r.tens[0]} tens each, ${r.tricks[r.team]} tricks to ${r.tricks[lost]}.` : `${r.tens[r.team]} tens to ${r.tens[lost]}.`;
+    title = r.sweep ? `${side} took every haath` : r.kot ? `Kot! ${side} took every ten` : `${side} won the hand`;
+    line = r.tens[0] === r.tens[1] ? `${r.tens[0]} tens each, ${haath(r.tricks[r.team])} to ${r.tricks[lost]}.` : `${r.tens[r.team]} tens to ${r.tens[lost]}.`;
   }
   return (
     <div class="result" role="status">
@@ -34,14 +41,16 @@ export function Result({ t, seat, room, busy }) {
         <h2>{title}</h2>
         <p>{line}</p>
         <Scores t={t} seat={seat} />
+        {quota(t) && <Owed t={t} seat={seat} />}
         <Mistakes t={t} seat={seat} />
       </div>
-      {seat >= 0 && !room.practice && (
+      {!room.practice && <NextUp t={t} room={room} busy={busy} />}
+      {!room.practice && (seat >= 0 || t.wait.some((w) => w.id === room.me)) && (
         <div class="foot">
           <button type="button" class="btn main" disabled={busy} onClick={() => room.act({ type: 'again' })}>
             Deal the next hand
           </button>
-          {room.boss && (
+          {room.boss && seat >= 0 && (
             <button type="button" class="btn" disabled={busy} onClick={() => (sure ? room.act({ type: 'end' }) : setSure(true))}>
               {sure ? 'Tap again to end' : 'End the game'}
             </button>
@@ -49,6 +58,50 @@ export function Result({ t, seat, room, busy }) {
         </div>
       )}
     </div>
+  );
+}
+
+// Who is waiting for a chair, so nobody is left out without the others knowing.
+function NextUp({ t, room, busy }) {
+  if (!t.wait.length) return null;
+  const bots = t.seats.filter((s) => s.bot).length;
+  const place = t.wait.findIndex((w) => w.id === room.me);
+  const gone = place < 0 ? [] : t.seats.map((s, i) => ({ s, i })).filter(({ s }) => !s.bot && !room.online(s.id));
+  const names = (list) => listNames(list.map((w) => w.name));
+  const inNext = t.wait.slice(0, bots);
+  const rest = t.wait.slice(bots);
+  if (place >= 0)
+    return (
+      <div class="nextup">
+        <p>
+          <strong>{place < bots ? "You're in from the next hand" : "You're watching"}</strong>{' '}
+          {place < bots ? 'You take over from a bot, with its score.' : 'Every seat is taken. You get the next one that comes free.'}
+        </p>
+        {gone.map(({ s, i }) => (
+          <button type="button" class="btn" key={i} disabled={busy} onClick={() => room.act({ type: 'take', seat: i })}>
+            Take {s.name}'s seat
+          </button>
+        ))}
+      </div>
+    );
+  return (
+    <div class="nextup">
+      <p>
+        {inNext.length > 0 && `${names(inNext)} ${inNext.length === 1 ? 'is' : 'are'} in from the next hand. `}
+        {rest.length > 0 && `${names(rest)} ${rest.length === 1 ? 'is' : 'are'} watching.`}
+      </p>
+    </div>
+  );
+}
+
+// Who still owes what, in 2-3-5 and 7-8.
+function Owed({ t, seat }) {
+  const lines = owedLines(t, seat);
+  return (
+    <section class="owed">
+      <h3>{t.phase === 'over' ? 'Still owed' : 'To settle'}</h3>
+      {lines.length ? lines.map((x) => <p key={x}>{x}</p>) : <p>Nobody owes anything.</p>}
+    </section>
   );
 }
 
@@ -73,6 +126,34 @@ export function Scores({ t, seat }) {
               <td>{names(x)}</td>
               <td>{m.wins[x]}</td>
               <td>{m.kots[x]}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    );
+  }
+  if (quota(t)) {
+    const r = t.hand && t.hand.phase === 'done' ? t.hand.result : null;
+    const rank = t.seats.map((_, i) => i).sort((a, b) => m.scores[b] - m.scores[a]);
+    return (
+      <table class="scores">
+        <thead>
+          <tr>
+            <th>Player</th>
+            {r && <th>This hand</th>}
+            <th>Extra in all</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rank.map((i) => (
+            <tr key={i} class={i === seat ? 'me' : ''}>
+              <td>{t.seats[i].name}</td>
+              {r && (
+                <td>
+                  {t.hand.tricks[i]} of {r.need[i]}
+                </td>
+              )}
+              <td>{signed(m.scores[i])}</td>
             </tr>
           ))}
         </tbody>
@@ -107,23 +188,32 @@ export function Scores({ t, seat }) {
 function Mistakes({ t, seat }) {
   const list = t.hand.review || [];
   const mk = t.game === 'mk';
-  const cost = (x) => (mk ? `${x / 10} ${x === 10 ? 'ten' : 'tens'}` : `${x} points`);
+  const cost = (x) => (quota(t) ? haath(x) : mk ? `${x / 10} ${x === 10 ? 'ten' : 'tens'}` : `${x} points`);
   const who = (i) => (i === seat ? 'you' : t.seats[i].name);
   const whose = (i) => (i === seat ? 'your' : `${t.seats[i].name}'s`);
   const lines = {
     gave: (r) => (
       <>
-        Threw <Chip c={r.card} /> on {whose(r.who)} trick. <Chip c={r.better} /> {r.takes ? 'would have won it.' : 'was free to throw.'}
+        Threw <Chip c={r.card} /> on {whose(r.who)} haath. <Chip c={r.better} /> {r.takes ? 'would have won it.' : 'was free to throw.'}
       </>
     ),
-    missed: (r) => (
-      <>
-        <Chip c={r.better} /> would have taken it. Played <Chip c={r.card} /> and let {who(r.who)} have it.
-      </>
-    ),
+    missed: (r) =>
+      !quota(t) ? (
+        <>
+          <Chip c={r.better} /> would have taken it. Played <Chip c={r.card} /> and let {who(r.who)} have it.
+        </>
+      ) : r.both ? (
+        <>
+          <Chip c={r.better} /> would have taken it, and <Chip c={r.card} /> would still have won haath {r.again}.
+        </>
+      ) : (
+        <>
+          <Chip c={r.better} /> would have taken it. Later, in haath {r.again}, it won nothing.
+        </>
+      ),
     kept: (r) => (
       <>
-        The trick was already safe. Could have added <Chip c={r.better} />, and {who(r.who)} took it later.
+        The haath was already safe. Could have added <Chip c={r.better} />, and {who(r.who)} took it later.
       </>
     ),
     led: (r) => (
@@ -137,6 +227,16 @@ function Mistakes({ t, seat }) {
     cut: (r) => (
       <>
         Cut with <Chip c={r.card} /> when {who(r.who)} already had it. <Chip c={r.better} /> was enough.
+      </>
+    ),
+    dear: (r) => (
+      <>
+        Won it with <Chip c={r.card} /> when <Chip c={r.better} /> was enough. That <Chip c={r.card} /> would have won haath {r.again} too.
+      </>
+    ),
+    waste: (r) => (
+      <>
+        Threw <Chip c={r.card} /> on a lost haath. With <Chip c={r.better} /> there instead, it would have won haath {r.again}.
       </>
     ),
     bid: (r) => (r.dropped >= r.short ? <>Fell {r.short} short, but the side's mistakes cost {r.dropped}. The bid was there.</> : <>Bid {t.hand.bid.amt} and fell {r.short} short.</>),
@@ -158,7 +258,7 @@ function Mistakes({ t, seat }) {
           <ul>
             {items.slice(0, 4).map((r, i) => (
               <li key={i}>
-                <b>{r.trick ? `Trick ${r.trick}` : 'The bid'}</b>
+                <b>{r.trick ? `Haath ${r.trick}` : 'The bid'}</b>
                 <span>{lines[r.kind](r)}</span>
                 {r.cost > 0 && <em>-{mk ? r.cost / 10 : r.cost}</em>}
               </li>
@@ -192,7 +292,7 @@ function Details({ g }) {
       </ol>
       {slipLine(g) && (
         <p class="hint">
-          {g.game === 'mk' ? 'Tens' : 'Points'} lost to mistakes: {slipLine(g)}
+          {quota(g) ? 'Haath' : g.game === 'mk' ? 'Tens' : 'Points'} lost to mistakes: {slipLine(g)}
         </p>
       )}
     </>
@@ -329,6 +429,7 @@ export function GameOver({ room }) {
     <main class="over">
       <h1>{headline(g)}</h1>
       <Scores t={t} seat={room.seat} />
+      {quota(t) && <Owed t={t} seat={room.seat} />}
       <section>
         <h2>Hand by hand</h2>
         <Details g={g} />
@@ -340,13 +441,9 @@ export function GameOver({ room }) {
         <AutoEmail />
       </section>
       <div class="foot">
-        {room.boss ? (
-          <button type="button" class="btn main" disabled={!!room.pending} onClick={() => room.act({ type: 'lobby' })}>
-            Back to the lobby
-          </button>
-        ) : (
-          <p>{room.ownerName} can take everyone back to the lobby.</p>
-        )}
+        <button type="button" class="btn main" disabled={!!room.pending} onClick={() => room.act({ type: 'lobby' })}>
+          Back to the lobby
+        </button>
       </div>
     </main>
   );
@@ -374,10 +471,11 @@ export function PastGames({ onBack }) {
           <ol class="standings">
             {standings(g).map(([who, x, kots]) => (
               <li key={who}>
-                {who} <b>{g.game === 'mk' ? `${x} won${kots ? `, ${kots} kot` : ''}` : x}</b>
+                {who} <b>{quota(g) ? signed(x) : g.game === 'mk' ? `${x} won${kots ? `, ${kots} kot` : ''}` : x}</b>
               </li>
             ))}
           </ol>
+          {quota(g) && debtLine(g) && <p>Still owed: {debtLine(g)}</p>}
           <Details g={g} />
           <EmailPoints g={g} />
         </details>

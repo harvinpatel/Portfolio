@@ -21,7 +21,7 @@
 // Phones keep old pages open for weeks. So every device says which build it has,
 // the newest one runs the table, and older ones reload themselves in the lobby.
 
-import { apply } from './engine.js';
+import { GAMES, apply } from './engine.js';
 import { autoStep } from './bots.js';
 
 // HiveMQ and EMQX carry every table. Some office, school and hotel networks block
@@ -37,7 +37,7 @@ const RELAYS = [
 const BEAT = 2500; // how often each device says it is here
 const GONE = 9000; // not heard for this long: shown as away
 const TAKEOVER = 8000; // host not heard for this long: next device takes over
-const KNOCK = 4000; // nobody answers a newcomer for this long: they open the table
+const KNOCK = 4000; // nobody answers someone who walks in for this long: they open the table
 const KEEP = 12 * 3600e3; // how long a table can be picked up again
 const DEAD = 9000; // a relay that owes an answer for this long is dropped
 const STUCK = 4000; // and after this long it stops counting as working
@@ -271,7 +271,7 @@ export class Room {
     this.relays = [];
     this.pending = null;
     this.hold = 0;
-    this.echoAt = this.linkedAt = this.saidAt = this.askedAt = this.joinAt = this.spareAt = 0;
+    this.echoAt = this.linkedAt = this.saidAt = this.askedAt = this.joinAt = this.spareAt = this.metAt = 0;
     this.awakeAt = this.tickAt = this.hostAt = Date.now();
     this.patience = KNOCK + Math.random() * 2500; // so two newcomers don't open it at once
     this.doc = null;
@@ -341,9 +341,13 @@ export class Room {
     const p = this.people.get(id) || { at: 0 };
     return !p.left && Date.now() - Math.max(p.at, this.linkedAt, this.awakeAt) < GONE;
   }
+  // A move is on its way and the table hasn't answered yet.
+  get stalled() {
+    return !!this.pending && Date.now() - this.pending.since > 1500;
+  }
   look() {
     const s = this.table;
-    return [this.linked, this.missing, this.blocked, this.hosting, s && s.seats.map((x) => x.bot || this.online(x.id)).join()].join('|');
+    return [this.linked, this.missing, this.blocked, this.hosting, this.stalled, s && s.seats.map((x) => x.bot || this.online(x.id)).join()].join('|');
   }
   isBoss(id) {
     return !!this.doc && (this.doc.owner === id || this.doc.host === id);
@@ -356,6 +360,13 @@ export class Room {
     return !!this.doc && this.doc.host === this.me && Date.now() >= this.hold && (this.linked || this.alone);
   }
 
+  // Who is asking for something, and which players aren't here right now. If one of
+  // those walks back in through another browser, the chair is still theirs.
+  asker(id) {
+    const away = this.table.seats.filter((x) => !x.bot && x.id !== id && !this.online(x.id)).map((x) => x.id);
+    return { id, boss: this.isBoss(id), away };
+  }
+
   // ---------- making a move ----------
 
   act(x) {
@@ -363,7 +374,7 @@ export class Room {
     if (!d || this.pending) return;
     let s;
     try {
-      s = apply(d.s, { id: this.me, boss: this.boss }, x);
+      s = apply(d.s, this.asker(this.me), x);
     } catch (err) {
       return this.onReject(err.message);
     }
@@ -440,7 +451,7 @@ export class Room {
     if (d.acks[m.p] === m.a) return this.offer(); // already done, they missed the answer
     let s;
     try {
-      s = apply(d.s, { id: m.p, boss: this.isBoss(m.p) }, m.x);
+      s = apply(d.s, this.asker(m.p), m.x);
     } catch (err) {
       this.say('no', { to: m.p, a: m.a, why: err.message });
       return this.offer();
@@ -472,13 +483,13 @@ export class Room {
     const quiet = now - Math.max(this.hostAt, this.linkedAt);
     const heirs = this.heirs(now);
     const place = heirs.indexOf(this.me);
-    if (place >= 0) {
-      if (quiet > TAKEOVER + place * 2500) this.commit(d.s, { e: d.e + 1, host: this.me });
-    } else if (!heirs.length && d.s.phase === 'lobby' && quiet > this.patience) {
-      // We aren't at this table yet and nobody at it is awake. The epoch stays the
-      // same, so if they did carry on without us, their table is the one that counts.
-      this.commit(d.s, { host: this.me });
-    }
+    const alone = heirs.length === (place < 0 ? 0 : 1);
+    if (alone && (place < 0 || this.metAt < this.linkedAt)) {
+      // We walked in and nobody at the table is awake. The epoch stays the same, so
+      // if they did carry on without us, their table is the one that counts.
+      const met = this.metAt >= this.linkedAt && d.s.phase !== 'lobby';
+      if (quiet > (met ? TAKEOVER : this.patience)) this.commit(d.s, { host: this.me });
+    } else if (place >= 0 && quiet > TAKEOVER + place * 2500) this.commit(d.s, { e: d.e + 1, host: this.me });
   }
 
   // Only between hands, so nobody's card gets lost in the move.
@@ -573,6 +584,8 @@ export class Room {
     }
     this.people.set(m.p, { at: now, see: !!m.see, build: m.build || 0 });
     if (m.spare) this.spareAt = now; // they can only hear us on the spare
+    if (this.doc && (m.p === this.doc.host || this.table.seats.some((x) => x.id === m.p) || this.table.wait.some((x) => x.id === m.p))) this.metAt = now;
+    if (m.k === 'st' && !GAMES[m.d.s.game]) return reloadFor(m.build); // a game this page is too old to know
     if (m.k === 'st') {
       const was = this.doc;
       const order = was ? newer(stamp(m.d), stamp(was)) : 1;

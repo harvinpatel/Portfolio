@@ -1,7 +1,7 @@
 // Home, lobby, and the frame around the table.
 import { render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { GAMES, MAX_SEATS, canDeal, decksFor, deckOf, matesFor, maxMates, newTable, tensToWin } from './engine.js';
+import { GAMES, MAX_SEATS, canDeal, decksFor, deckOf, matesFor, maxMates, newTable, quota, tensToWin, whoPlays } from './engine.js';
 import { Room, cleanCode, newCode, savedTable, store, whoAmI } from './net.js';
 import { Card, PointsRing, Sheet, initial, soundOn } from './parts.jsx';
 import { keep, sendWaiting } from './records.js';
@@ -102,7 +102,7 @@ function App() {
     screen = (
       <Notice
         title="You're off this table"
-        text="Someone gave your seat away. You can join again with the same code."
+        text="Someone gave your seat away, or you're playing in another browser or on another phone now. Join again to play here."
         go="Join again"
         onGo={() => {
           room.rejoin();
@@ -195,7 +195,9 @@ function Home({ me, name, setName, enter, say, setView }) {
   };
   const Game = ({ id, children }) => (
     <article class="game">
-      <h3>{GAMES[id].name}</h3>
+      <h3>
+        {GAMES[id].name} {GAMES[id].short && <small>{GAMES[id].short}</small>}
+      </h3>
       <p>{children}</p>
       <div class="acts">
         <button type="button" class="btn main" onClick={() => open(id)}>
@@ -218,7 +220,7 @@ function Home({ me, name, setName, enter, say, setView }) {
       </div>
       <div class="desk">
         <h1>Patta</h1>
-        <p class="lede">Kali Teeri and Mindi Kot with your cousins, wherever they are.</p>
+        <p class="lede">Card games with your cousins, wherever they are.</p>
 
         <label class="field">
           <span>Your name</span>
@@ -272,6 +274,8 @@ function Home({ me, name, setName, enter, say, setView }) {
         <div class="games">
           {Game({ id: 'kt', children: '4 to 8 players. Win the bid, call a card, and find out who your bheru is when it lands.' })}
           {Game({ id: 'mk', children: '4, 6 or 8 players in two teams. Catch the tens. All of them is a kot.' })}
+          {Game({ id: 'dt', children: '3 players, who need 2, 3 and 5 haath. Fall short and you owe one, or a card gets picked from your next hand.' })}
+          {Game({ id: 'sa', children: '2 players, who need 7 and 8 haath. Ten of your cards lie on the table, five of them face down.' })}
         </div>
         <button type="button" class="link" onClick={() => setView('past')}>
           Past games and points
@@ -314,7 +318,7 @@ function Shell({ room, exit, say, setView }) {
         </button>
         <span class="at">
           Table <b>{room.code}</b>
-          {!room.linked && !room.alone && <i class="off">Reconnecting</i>}
+          {!room.linked && !room.alone ? <i class="off">Reconnecting</i> : room.stalled && <i class="off">One moment</i>}
         </span>
         <nav>
           {t.phase === 'play' && (
@@ -437,6 +441,8 @@ function Lobby({ room, invite, setOpen }) {
   const target = sizes.find((x) => x >= n) || sizes[sizes.length - 1];
   const ready = canDeal(t);
   const teams = t.game === 'mk';
+  const plays = whoPlays(t); // 2-3-5 and 7-8 only have so many chairs
+  const watchers = t.seats.filter((_, i) => !plays[i]).map((s) => s.name);
 
   const tapSeat = (i) => {
     if (!boss || busy) return;
@@ -467,7 +473,7 @@ function Lobby({ room, invite, setOpen }) {
               <button type="button" class="person" disabled={!boss} aria-label={boss ? `Move ${s.name}` : s.name} onClick={() => tapSeat(i)}>
                 <span class="disc">{initial(s.name)}</span>
                 <b>{s.name}</b>
-                <small>{s.id === room.me ? 'You' : s.bot ? 'Bot' : room.online(s.id) ? '' : 'Away'}</small>
+                <small>{[s.id === room.me ? 'You' : s.bot ? 'Bot' : room.online(s.id) ? '' : 'Away', plays[i] ? '' : 'watching'].filter(Boolean).join(', ')}</small>
               </button>
               {boss && s.id !== room.me && (
                 <button type="button" class="quiet" aria-label={`Remove ${s.name}`} disabled={busy} onClick={() => act({ type: 'remove', id: s.id })}>
@@ -503,7 +509,7 @@ function Lobby({ room, invite, setOpen }) {
 
       <section class="setup">
         {boss ? (
-          <Choice label="Game" value={t.game} options={Object.entries(GAMES).map(([id, g]) => [id, g.name])} onPick={(game) => act({ type: 'game', game })} />
+          <Choice label="Game" value={t.game} options={Object.entries(GAMES).map(([id, g]) => [id, g.short || g.name])} onPick={(game) => act({ type: 'game', game })} />
         ) : (
           <h2>{GAMES[t.game].name}</h2>
         )}
@@ -518,9 +524,10 @@ function Lobby({ room, invite, setOpen }) {
           <>
             {!ready && (
               <p>
-                {n > target ? `${GAMES[t.game].name} takes up to ${target}.` : `Waiting for ${target - n} more. Or fill the empty seats with bots.`}
+                {n > target ? `${GAMES[t.game].name} takes up to ${target}.` : `Waiting for ${target - n} more. Or fill the empty ${target - n === 1 ? 'seat with a bot' : 'seats with bots'}.`}
               </p>
             )}
+            {ready && watchers.length > 0 && <p>The first {target} play. {watchers.length === 1 ? `${watchers[0]} watches` : 'The others watch'} this game and {watchers.length === 1 ? 'plays' : 'play'} the next.</p>}
             {ready ? (
               <button type="button" class="btn main wide" disabled={busy} onClick={() => act({ type: 'start' })}>
                 Deal the cards
@@ -545,6 +552,8 @@ function Lobby({ room, invite, setOpen }) {
 
 function HouseRules({ t, boss, act }) {
   const o = t.opts;
+  const top7 = o.top7 !== false;
+  const piles = o.piles !== false;
   const n = Math.max(4, t.seats.length);
   const decks = decksFor(n, o);
   const set = (x) => act({ type: 'opts', set: x });
@@ -559,6 +568,33 @@ function HouseRules({ t, boss, act }) {
       {note && <small>{note}</small>}
     </div>
   );
+  if (quota(t))
+    return (
+      <div class="rules">
+        {row({
+          name: 'The 7s',
+          field: 'top7',
+          value: top7,
+          options: [[true, '7 of hearts on top'], [false, 'Ace on top']],
+          note: top7
+            ? 'The 7 of hearts beats everything, then the 7 of spades, then the ace of trump. Both sevens always count as trumps.'
+            : 'The ace of trump is the highest card. A 7 is the lowest of its suit.',
+        })}
+        {t.game === 'sa' &&
+          row({
+            name: 'Your 15 cards',
+            field: 'piles',
+            value: piles,
+            options: [[true, 'Ten on the table'], [false, 'All in hand']],
+            note: piles ? 'Five in hand, and five face up on the table with five face down under them.' : 'Nothing on the table. You hold all fifteen.',
+          })}
+        <div class="rule">
+          <span>Falling short</span>
+          <b>The player who's short picks how to settle</b>
+          <small>Owe the haath, or let the other player pick a card from their next hand.</small>
+        </div>
+      </div>
+    );
   const each = canDeal(t) ? deckOf(t).length / t.seats.length : 0;
   const out = canDeal(t) ? 52 * decks - deckOf(t).length : 0;
   const dealt = each ? `${each} cards each${out ? `, with ${out} of the 2s left out so it's even` : ''}.` : '';
@@ -612,16 +648,17 @@ function HouseRules({ t, boss, act }) {
 
 function Rules({ t }) {
   const o = t.opts;
+  if (quota(t)) return <QuotaRules t={t} />;
   const n = Math.max(4, t.seats.length);
   const decks = decksFor(n, o);
-  const twins = decks === 2 && <p>With two decks every card has a twin. If both land in the same trick, the later one wins.</p>;
+  const twins = decks === 2 && <p>With two decks every card has a twin. If both land in the same haath, the later one wins.</p>;
   if (t.game === 'mk')
     return (
       <div class="how">
         <p>
-          Two teams, sitting alternately. The team that catches more tens wins the hand: {tensToWin(t)} is enough. If it's level, the team with more tricks wins.
+          Two teams, sitting alternately. The team that catches more tens wins the hand: {tensToWin(t)} is enough. If it's level, the team with more haath wins.
         </p>
-        <p>Follow the suit that was led if you can. The highest trump takes the trick, or the highest card of the suit led if nobody trumped.</p>
+        <p>Follow the suit that was led if you can. The highest trump takes the haath (હાથ), or the highest card of the suit led if nobody trumped.</p>
         {twins}
         {o.sir === 'cut' ? (
           <p>Cut sir: there is no trump at the start. The first time someone can't follow suit, the card they play sets the trump for the rest of the hand.</p>
@@ -650,10 +687,46 @@ function Rules({ t }) {
           ? `Whoever holds ${mates === 1 ? 'it' : 'one'} is with them, and nobody else knows until the card is played.`
           : `There are two of each card, so they also say whether the 1st or the 2nd one played is with them. If they hold one themselves, it's whoever has the other.`}
       </p>
-      <p>The bidder leads. Follow suit if you can, otherwise play anything. The highest trump takes the trick, or the highest card of the suit led.</p>
+      <p>The bidder leads. Follow suit if you can, otherwise play anything. The highest trump takes the haath (હાથ), or the highest card of the suit led.</p>
       {twins}
       <p>{o.top3 ? 'At this table the 3 of spades is always the highest trump, whatever the trump suit is.' : 'At this table the 3 of spades ranks as an ordinary 3, so it needs protecting.'}</p>
       <p>Every hand is played to the last card. If the bidder's side reaches the target, each of them scores the bid. If not, everyone else scores it.</p>
+    </div>
+  );
+}
+
+function QuotaRules({ t }) {
+  const o = t.opts;
+  const three = t.game === 'dt';
+  return (
+    <div class="how">
+      <p>
+        {three
+          ? 'Three players, everyone for themselves, ten haath to share. The dealer needs 2 of them, the player on their right needs 5, and the third needs 3. The deal moves round, so everyone gets each target in turn.'
+          : 'Two players and fifteen haath. The dealer needs 7 of them and the other player needs 8. You take turns dealing.'}
+      </p>
+      <p>There are 30 cards: the eights and up, and the sevens of hearts and spades.</p>
+      <p>
+        Everyone gets five cards first. Whoever needs {three ? 5 : 8} picks the trump from those, and leads once the rest are dealt.
+        {!three && o.piles !== false && ' You hold five. The other ten lie on the table, five face up with five face down under them. Play the top one and the one below turns over for the next haath.'}
+      </p>
+      <p>Follow the suit that was led if you can{!three && o.piles !== false ? ', from your hand or from the table' : ''}. The highest trump takes the haath (હાથ), or the highest card of the suit led.</p>
+      <p>
+        {o.top7 !== false
+          ? 'The 7 of hearts beats everything, then comes the 7 of spades, then the ace of trump. Both sevens count as trumps whatever the trump is, so they never have to follow hearts or spades.'
+          : 'The ace of trump is the highest card. The sevens are the lowest heart and the lowest spade.'}
+      </p>
+      <p>
+        <b>If you fall short</b>, someone else has your haath. You pick how to settle each one:
+      </p>
+      <ul>
+        <li>
+          <b>Owe it.</b> Give a full haath back next hand. If you can't, it carries forward. Debts are simplified: if you owe Meet and Meet owes Raj, you owe Raj.
+        </li>
+        <li>
+          <b>Let them pick a card.</b> They pick one blind from your next hand and look at it. They can keep it and give you one of theirs, or give it back.
+        </li>
+      </ul>
     </div>
   );
 }

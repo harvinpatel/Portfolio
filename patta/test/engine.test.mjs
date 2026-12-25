@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deckFor, face, points } from '../src/cards.js';
+import { THIRTY, deckFor, face, points } from '../src/cards.js';
 import {
-  GAMES, apply, canOpen, deckOf, decksFor, holdsCall, legal, matesFor, minNextBid, mySide, newTable, playedOwn, setRandom,
-  sidesKnown, surelyBheru, teamTally, totalPoints,
+  GAMES, apply, canDeal, canOpen, debts, deckOf, decksFor, holdsCall, legal, matesFor, minNextBid, mySide, needOf, newTable, openCards, playedOwn,
+  quota, rulesOf, setRandom, sidesKnown, surelyBheru, teamTally, totalPoints, whoPlays,
 } from '../src/engine.js';
 import { autoStep, botMove } from '../src/bots.js';
+import { reviewTricks } from '../src/quota.js';
 
 // Repeatable shuffles, so a failure can be replayed.
 function seeded(seed) {
@@ -558,9 +559,285 @@ test('referee: a missed bid says how far short it was', () => {
   assert.deepEqual([bid.seat, bid.short, bid.dropped], [0, 170, 0]); // 30 points in this made-up ending
 });
 
+// ---------- 2-3-5 and 7-8 ----------
+
+// A hand of 2-3-5 with the last trick still to play, and these totals once it's over.
+// Seats are bots unless named, so the referee stays out of it.
+function lastTrick(t, took) {
+  const h = t.hand;
+  const last = took.findIndex((x) => x > 0);
+  const winners = took.flatMap((x, s) => Array(x - (s === last ? 1 : 0)).fill(s));
+  const rest = THIRTY.filter((c) => !['8S', '9S', 'AS'].includes(c));
+  Object.assign(h, { trump: 'S', phase: 'play', turn: 0, rest: null, piles: null, queue: [], pull: null });
+  h.past = winners.map((w, i) => ({ w, p: [0, 1, 2].map((s) => [s, rest[i * 3 + s], 0]) }));
+  h.tricks = took.map((x, s) => x - (s === last ? 1 : 0));
+  const low = ['8S', '9S'];
+  h.hands = [0, 1, 2].map((s) => [s === last ? 'AS' : low.shift()]);
+  t.seats.forEach((s) => (s.bot = true));
+  return collect(playAll(t, h.hands.flat()));
+}
+const dealt = (dealer, opts) => {
+  const t = start('dt', 3, opts);
+  t.hand.dealer = dealer;
+  return t;
+};
+const owe = (t, cards = []) => apply(t, { seat: t.hand.turn }, { type: 'settle', cards });
+const next = (t) => apply(t, me('p0'), { type: 'again' });
+
+test('2-3-5: thirty cards, ten each, and the targets go round with the deal', () => {
+  assert.equal(THIRTY.length, 30);
+  assert.deepEqual(THIRTY.filter((c) => c[0] === '7').sort(), ['7H', '7S']);
+  let t = start('dt', 3);
+  const d = t.hand.dealer;
+  assert.deepEqual([0, 1, 2].map((k) => needOf(t, (d + k) % 3)), [2, 5, 3]); // dealer, then to the right
+  assert.deepEqual([t.hand.phase, t.hand.turn], ['trump', (d + 1) % 3]);
+  assert.deepEqual(t.hand.hands.map((h) => h.length), [5, 5, 5]); // the trump comes from the first five
+  const five = [...t.hand.hands[t.hand.turn]];
+  assert.throws(() => apply(t, { seat: d }, { type: 'trump', suit: 'H' }), /your turn/);
+  t = apply(t, { seat: t.hand.turn }, { type: 'trump', suit: 'H' });
+  assert.deepEqual([t.hand.phase, t.hand.turn, t.hand.trump], ['play', (d + 1) % 3, 'H']);
+  assert.deepEqual(t.hand.hands.map((h) => h.length), [10, 10, 10]);
+  assert.ok(five.every((c) => t.hand.hands[(d + 1) % 3].includes(c)));
+});
+
+test('7-8: the dealer needs 7, the other 8, with five in hand and ten on the table', () => {
+  let t = start('sa', 2);
+  const d = t.hand.dealer;
+  assert.deepEqual([needOf(t, d), needOf(t, 1 - d), t.hand.turn], [7, 8, 1 - d]);
+  t = apply(t, { seat: 1 - d }, { type: 'trump', suit: 'C' });
+  assert.deepEqual(t.hand.hands.map((h) => h.length), [5, 5]);
+  assert.deepEqual(t.hand.piles.map((r) => r.length), [5, 5]);
+  assert.equal(new Set([...t.hand.hands, ...t.hand.piles].flat(2)).size, 30);
+  assert.equal(openCards(t.hand, 0).length, 10); // the ones underneath can't be played yet
+
+  // a card on the table can be played, and what's under it turns over after the trick
+  const s = t.hand.turn;
+  const [up, under] = t.hand.piles[s][2];
+  assert.throws(() => apply(t, { seat: s }, { type: 'play', card: under }), /not in your hand/);
+  t = apply(t, { seat: s }, { type: 'play', card: up });
+  assert.deepEqual(t.hand.piles[s][2], [null, under]);
+  t = apply(t, { seat: 1 - s }, { type: 'play', card: legal(t, 1 - s)[0] });
+  assert.deepEqual(t.hand.piles[s][2], [null, under]);
+  t = collect(t);
+  assert.deepEqual(t.hand.piles[s][2], [under, null]);
+
+  // or all fifteen in hand
+  t = start('sa', 2, { piles: false });
+  t = apply(t, { seat: t.hand.turn }, { type: 'trump', suit: 'C' });
+  assert.deepEqual([t.hand.piles, t.hand.hands.map((h) => h.length)], [null, [15, 15]]);
+});
+
+test('7s on top: 7 of hearts, then 7 of spades, then the ace of trump, and both count as trumps', () => {
+  const quick = (hands, opts) => setUp('dt', hands, { trump: 'C', rest: null, piles: null }, opts);
+  let t = playAll(quick(['AC 8D', '7S 9D', '7H TD']), ['AC', '7S', '7H']);
+  assert.equal(t.hand.trick.win, 2);
+  t = playAll(quick(['7S 8D', 'AC 9D', 'KC TD']), ['7S', 'AC', 'KC']); // led, it asks for trumps
+  assert.equal(t.hand.trick.win, 0);
+  t = playAll(quick(['AH 8D', '7H 9D', 'KH TD']), ['AH']);
+  assert.deepEqual(legal(t, 1), ['7H', '9D']); // it isn't a heart, so nothing to follow with
+  t = playAll(quick(['AC 8D', '7H 9D', 'KC TD']), ['AC']);
+  assert.deepEqual(legal(t, 1), ['7H']); // but it is a trump
+});
+
+test('ace on top: the sevens are just the lowest heart and the lowest spade', () => {
+  const low = { top7: false };
+  const quick = (hands) => setUp('dt', hands, { trump: 'C', rest: null, piles: null }, low);
+  let t = playAll(quick(['AC 8D', '7S 9D', '7H TD']), ['AC', '7S', '7H']);
+  assert.equal(t.hand.trick.win, 0);
+  t = playAll(quick(['8H 8D', '7H 9D', 'KH TD']), ['8H']);
+  assert.deepEqual(legal(t, 1), ['7H']); // now it is a heart
+});
+
+test('owing a trick: an extra one next time pays it back', () => {
+  let t = lastTrick(dealt(2), [4, 4, 2]); // needed 5, 3, 2
+  assert.deepEqual([t.hand.phase, t.hand.turn, t.hand.result.diff], ['settle', 0, [-1, 1, 0]]);
+  t = owe(t);
+  assert.deepEqual([t.hand.phase, t.match.due, debts(t.match.due)], ['done', [-1, 1, 0], [{ from: 0, to: 1, n: 1 }]]);
+  t = lastTrick(next(t), [3, 5, 2]); // needed 2, 5, 3: seat 0 makes one extra, seat 2 is one short
+  assert.deepEqual([t.hand.phase, t.hand.turn], ['settle', 2]);
+  assert.deepEqual(debts(t.match.due), [{ from: 2, to: 1, n: 1 }]); // seat 0 is clear, and seat 2 owes seat 1
+});
+
+test('owing a trick: it carries forward, and debts are simplified', () => {
+  let t = owe(lastTrick(dealt(2), [4, 4, 2])); // seat 0 owes seat 1
+  t = lastTrick(next(t), [2, 4, 4]); // needed 2, 5, 3: seat 1 is short, but it was owed one
+  assert.equal(t.hand.phase, 'done'); // so nobody has anything to decide
+  assert.deepEqual(debts(t.match.due), [{ from: 0, to: 2, n: 1 }]); // 0 owed 1, 1 owes 2: now 0 owes 2
+  t = lastTrick(next(t), [3, 2, 5]); // needed 3, 2, 5: everyone exact
+  assert.deepEqual([t.hand.phase, debts(t.match.due)], ['done', [{ from: 0, to: 2, n: 1 }]]);
+  assert.deepEqual(t.match.scores, [-1, 0, 1]);
+  assert.deepEqual(debts([-3, 2, 1]), [{ from: 0, to: 1, n: 2 }, { from: 0, to: 2, n: 1 }]);
+  assert.deepEqual(debts([-1, -2, 3]), [{ from: 1, to: 2, n: 2 }, { from: 0, to: 2, n: 1 }]);
+});
+
+test('settling with cards: one blind pick for every trick short, kept, swapped or given back', () => {
+  let t = lastTrick(dealt(2), [3, 5, 2]); // seat 0 is two short, seat 1 two over
+  t = owe(t, [[1, 2]]);
+  assert.deepEqual([t.hand.phase, t.match.due, t.match.pulls], ['done', [0, 0, 0], [{ by: 1, from: 0, n: 2 }]]);
+  t = next(t); // seat 1 picks the trump this time
+  assert.deepEqual([t.hand.phase, t.hand.turn], ['trump', 1]);
+  t = apply(t, { seat: 1 }, { type: 'trump', suit: 'D' });
+  assert.deepEqual([t.hand.phase, t.hand.turn, t.hand.pull.from, t.hand.pull.fan.length], ['pull', 1, 0, 10]);
+  assert.deepEqual([...t.hand.pull.fan].sort(), [...t.hand.hands[0]].sort());
+  assert.throws(() => apply(t, { seat: 0 }, { type: 'pull', i: 0 }), /your turn/);
+  assert.throws(() => apply(t, { seat: 1 }, { type: 'pull', i: 10 }), /Pick one/);
+
+  const first = t.hand.pull.fan[3];
+  t = apply(t, { seat: 1 }, { type: 'pull', i: 3 });
+  assert.deepEqual([t.hand.phase, t.hand.pull.card, t.hand.hands[0].length], ['give', first, 9]);
+  assert.throws(() => apply(t, { seat: 1 }, { type: 'give', card: t.hand.hands[0][0] }), /not in your hand/);
+  const own = t.hand.hands[1][0];
+  t = apply(t, { seat: 1 }, { type: 'give', card: own }); // kept, for one of their own
+  assert.ok(t.hand.hands[1].includes(first) && t.hand.hands[0].includes(own));
+  assert.deepEqual(t.hand.hands.map((h) => h.length), [10, 10, 10]);
+
+  assert.equal(t.hand.phase, 'pull'); // the second one
+  const before = t.hand.hands.map((h) => [...h].sort());
+  t = apply(t, { seat: 1 }, { type: 'pull', i: 0 });
+  t = apply(t, { seat: 1 }, { type: 'give', card: t.hand.pull.card }); // looked at, and given back
+  assert.deepEqual(t.hand.hands.map((h) => [...h].sort()), before);
+  assert.deepEqual([t.hand.phase, t.hand.turn], ['play', 1]);
+});
+
+test('settling: one of each, two people to pay, and two people short', () => {
+  let t = lastTrick(dealt(2), [3, 4, 3]); // seat 0 is two short, the others one over each
+  t = owe(t, [[2, 1]]); // a card for seat 2, a trick for seat 1
+  assert.deepEqual([t.match.due, t.match.pulls], [[-1, 1, 0], [{ by: 2, from: 0, n: 1 }]]);
+
+  t = lastTrick(dealt(2), [8, 1, 1]); // needed 5, 3, 2
+  assert.equal(t.hand.turn, 1);
+  t = owe(t, [[0, 9]]); // asking for more than you owe changes nothing extra
+  assert.deepEqual([t.hand.phase, t.hand.turn, t.match.pulls], ['settle', 2, [{ by: 0, from: 1, n: 2 }]]);
+  t = owe(t, [[0, 1]]);
+  t = next(t); // seat 0 deals, so its pick from seat 2 comes before the one from seat 1
+  assert.deepEqual(t.hand.queue.map((p) => [p.by, p.from, p.n]), [[0, 2, 1], [0, 1, 2]]);
+});
+
+test('ending the game turns cards nobody got to pick back into tricks owed', () => {
+  let t = owe(lastTrick(dealt(2), [4, 4, 2]), [[1, 1]]);
+  assert.deepEqual(t.match.due, [0, 0, 0]);
+  const over = apply(t, me('p0'), { type: 'end' });
+  assert.deepEqual([over.phase, over.match.due], ['over', [-1, 1, 0]]);
+  const mid = apply(next(t), me('p0'), { type: 'end' }); // the next hand had only just been dealt
+  assert.deepEqual([mid.phase, mid.match.due, mid.match.log.length], ['over', [-1, 1, 0], 1]);
+  const asking = apply(lastTrick(dealt(2), [4, 4, 2]), me('p0'), { type: 'end' }); // before they chose
+  assert.deepEqual([asking.phase, asking.match.due, asking.match.log.length], ['over', [-1, 1, 0], 1]);
+});
+
+test('2-3-5 with a crowd: the first three people play, the rest watch and get the next game', () => {
+  let t = table('dt', 5);
+  assert.ok(canDeal(t));
+  assert.deepEqual(whoPlays(t), [true, true, true, false, false]);
+  t = apply(t, me('p0'), { type: 'start' });
+  assert.deepEqual([t.seats.map((s) => s.id), t.wait.map((w) => w.id)], [['p0', 'p1', 'p2'], ['p3', 'p4']]);
+  const took = { 5: 4, 3: 4, 2: 2 }; // by target
+  t = apply(owe(lastTrick(t, [0, 1, 2].map((i) => took[needOf(t, i)]))), me('p0'), { type: 'end' });
+  t.seats.forEach((s) => (s.bot = false));
+  t = apply(t, me('p0'), { type: 'lobby' });
+  assert.deepEqual(t.seats.map((s) => s.id), ['p3', 'p4', 'p0', 'p1', 'p2']); // whoever sat out is first in line
+  t = apply(t, me('p0'), { type: 'start' });
+  assert.deepEqual([t.seats.map((s) => s.id), t.wait.map((w) => w.id)], [['p3', 'p4', 'p0'], ['p1', 'p2']]);
+  // bots make way for people, and spare ones leave when the game gets smaller
+  t = table('kt', 2);
+  t = apply(t, me('p0'), { type: 'fill' });
+  t = apply(t, me('p0'), { type: 'game', game: 'sa' });
+  assert.deepEqual(t.seats.map((s) => s.id), ['p0', 'p1']);
+});
+
+// Play these tricks, and hand back what the referee said. Seats 0, 1 and 2, clubs are trumps.
+function trickCourt(tricks) {
+  const t = start('dt', 3, {});
+  const used = tricks.flatMap((x) => x.split(' '));
+  Object.assign(t.hand, { trump: 'C', phase: 'play', turn: 0, rest: null, piles: null });
+  const h = t.hand;
+  h.hands = [[], [], []];
+  let lead = 0;
+  const order = [];
+  for (const x of tricks) {
+    const cards = x.split(' ');
+    cards.forEach((c, j) => h.hands[(lead + j) % 3].push(c));
+    order.push(cards);
+    const probe = playAll(setUp('dt', [0, 1, 2].map((s) => cards[(s - lead + 3) % 3]), { trump: 'C', turn: lead, rest: null, piles: null }), cards);
+    lead = probe.hand.trick.win;
+  }
+  const spare = THIRTY.filter((c) => !used.includes(c));
+  let u = t;
+  for (const cards of order) u = collect(playAll(u, cards));
+  // the rest of the hand is a formality
+  u.hand.past.push(...Array.from({ length: spare.length / 3 }, (_, i) => ({ w: 0, p: [0, 1, 2].map((s) => [s, spare[i * 3 + s], 0]) })));
+  return u;
+}
+const ruling = (tricks, seat) => {
+  const t = trickCourt(tricks);
+  t.seats.forEach((s, i) => (s.bot = i !== seat));
+  return reviewTricks(t, rulesOf(t)).filter((r) => r.trick <= tricks.length && r.again <= tricks.length).map(({ kind, trick, card, better, cost, again }) => ({ kind, trick, card, better, cost, again }));
+};
+
+test('referee in 2-3-5: a trick you could have had', () => {
+  // seat 2 plays last on the queen with the king in hand, ducks, and the king falls to the ace
+  assert.deepEqual(ruling(['QH 8H JH', 'AH 8D KH'], 2), [{ kind: 'missed', trick: 1, card: 'JH', better: 'KH', cost: 1, again: 2 }]);
+  // here the king did win something later, but the jack would have been enough for that
+  const both = trickCourt(['QH 8H JH', 'TH 9H KH']);
+  both.seats.forEach((s, i) => (s.bot = i !== 2));
+  assert.deepEqual(reviewTricks(both, rulesOf(both)).filter((r) => r.trick < 3).map((r) => [r.kind, r.better, r.again, r.both]), [['missed', 'KH', 2, true]]);
+  // seat 2 wins with the ace when the ten was enough, and the ten loses to the king
+  assert.deepEqual(ruling(['9D 8D AD', 'TD 8S KD'], 2).map((r) => [r.kind, r.better, r.again]), [['dear', 'TD', 2]]);
+  // seat 1 throws the king of spades under the ace, and could have won the next spade with it
+  assert.deepEqual(ruling(['AS KS 9S', 'QS 8S JS'], 1).map((r) => [r.kind, r.card, r.better, r.again]), [['waste', 'KS', '8S', 2]]);
+  // nothing to be done here: every card was the right one
+  assert.deepEqual(ruling(['AS 8S 9S', 'QS KS JS'], 1), []);
+});
+
+// ---------- coming back ----------
+
+test('someone who left gets their own seat back, whatever is on the screen', () => {
+  let t = apply(start('kt', 4), { id: 'p2' }, { type: 'leave' });
+  assert.deepEqual([t.seats[2].bot, t.seats[2].name], [true, 'P2']);
+  const back = (x, by, name = 'P2') => apply(x, by, { type: 'join', name });
+  assert.deepEqual(back(t, { id: 'p2' }).seats[2], { id: 'p2', name: 'P2', bot: false, auto: false });
+  const done = { ...t, hand: { ...t.hand, phase: 'done', result: {} } }; // the scoreboard is up
+  assert.equal(back(done, { id: 'p2' }).seats[2].id, 'p2');
+  const over = { ...t, phase: 'over' };
+  assert.equal(back(over, { id: 'p2' }).seats[2].id, 'p2');
+  // in another browser they are a stranger with the same name
+  assert.equal(back(t, { id: 'new' }).seats[2].id, 'new');
+  assert.equal(back(t, { id: 'new' }).wait.length, 0);
+  // and someone else is still someone else
+  assert.deepEqual(back(t, { id: 'new' }, 'Meet').wait, [{ id: 'new', name: 'Meet' }]);
+});
+
+test('a second browser takes the seat over only while the first one is gone', () => {
+  const t = start('kt', 4);
+  const here = apply(t, { id: 'new', away: [] }, { type: 'join', name: 'p1' });
+  assert.deepEqual([here.seats[1].id, here.wait], ['p1', [{ id: 'new', name: 'p1 2' }]]);
+  const gone = apply(t, { id: 'new', away: ['p1'] }, { type: 'join', name: 'p1' });
+  assert.deepEqual([gone.seats[1].id, gone.seats[1].name, gone.wait], ['new', 'P1', []]);
+  // they came in just before the other page was noticed missing: one tap takes the seat
+  assert.throws(() => apply(here, { id: 'new', away: [] }, { type: 'take', seat: 1 }), /Someone is sitting there/);
+  const took = apply(here, { id: 'new', away: ['p1'] }, { type: 'take', seat: 1 });
+  assert.deepEqual([took.seats[1].id, took.seats[1].name, took.wait], ['new', 'P1', []]);
+});
+
+test('whoever is waiting at the scoreboard can deal, and takes over from a bot', () => {
+  let t = table('kt', 3);
+  t = apply(t, me('p0'), { type: 'bot' });
+  t = apply(t, me('p0'), { type: 'start' });
+  t = apply(t, { id: 'p1' }, { type: 'leave' });
+  t = apply(t, { id: 'meet' }, { type: 'join', name: 'Meet' });
+  t.hand.phase = 'done';
+  assert.throws(() => apply(t, { id: 'nobody' }, { type: 'again' }), /Only players/);
+  t = apply(t, { id: 'meet' }, { type: 'again' });
+  assert.deepEqual(t.seats.map((s) => s.id === 'meet'), [false, false, false, true]); // the bot's chair, not P1's
+  assert.deepEqual([t.wait, t.hand.phase], [[], 'bid']);
+  t.phase = 'over';
+  t = apply(t, { id: 'meet' }, { type: 'lobby' }); // and anyone can go back to the lobby
+  assert.equal(t.phase, 'lobby');
+});
+
 // ---------- whole matches ----------
 
 for (const [game, sizes] of Object.entries(GAMES).map(([g, x]) => [g, x.sizes])) {
+  if (quota({ game })) continue;
   const variants =
     game === 'kt'
       ? [{ top3: false }, { top3: true }, { mates: 1 }, { decks: 2 }, { decks: 2, top3: true, mates: 3 }]
@@ -632,3 +909,65 @@ for (const [game, sizes] of Object.entries(GAMES).map(([g, x]) => [g, x.sizes]))
           }
         });
 }
+
+for (const [game, n, variants] of [
+  ['dt', 3, [{}, { top7: false }, { decks: 2 }]],
+  ['sa', 2, [{}, { top7: false }, { piles: false }, { piles: false, top7: false }]],
+])
+  for (const opts of variants)
+    for (const brain of ['random', 'bots'])
+      test(`${game}, ${JSON.stringify(opts)}, ${brain}: 40 full hands`, () => {
+        const rnd = seeded(n * 104729 + brain.length * 31 + JSON.stringify(opts).length);
+        setRandom(rnd);
+        let t = start(game, n, opts);
+        t.seats.forEach((s) => (s.bot = false));
+        const due = Array(n).fill(0); // our own books
+        let picks = 0;
+        let expected = 0;
+        for (let hands = 0, steps = 0; hands < 40; ) {
+          assert.ok(++steps < 9000, 'a hand never finished');
+          const h = t.hand;
+          assert.equal(due.reduce((a, b) => a + b, 0), 0);
+          if (h.phase === 'done') {
+            const all = h.past.flatMap((k) => k.p.map(([, c]) => c));
+            assert.equal(new Set(all).size, 30);
+            assert.equal(h.tricks.reduce((a, b) => a + b, 0), 30 / n);
+            assert.equal(h.result.need.reduce((a, b) => a + b, 0), 30 / n);
+            h.tricks.forEach((x, s) => assert.equal(x, h.past.filter((k) => k.w === s).length));
+            assert.deepEqual(t.match.due, due);
+            for (const m of h.review) assert.ok(m.cost >= 1 && m.better && m.again > 0 && m.trick > 0);
+            expected += t.match.pulls.reduce((a, p) => a + p.n, 0);
+            hands++;
+            t = apply(t, { id: 'p1' }, { type: 'again' });
+            continue;
+          }
+          if (h.phase === 'trick') {
+            t = collect(t);
+            if (t.hand.past.length === 30 / n) t.hand.tricks.forEach((x, s) => (due[s] += x - needOf(t, s)));
+            continue;
+          }
+          const seat = h.turn;
+          let a = botMove(t, seat);
+          if (brain === 'random') {
+            if (h.phase === 'trump') a = { type: 'trump', suit: 'SHCD'[rnd(4)] };
+            if (h.phase === 'give') a = { type: 'give', card: [h.pull.card, ...h.hands[seat]][rnd(h.hands[seat].length + 1)] };
+            if (h.phase === 'settle') a = { type: 'settle', cards: debts(due).filter((d) => d.from === seat).map((d) => [d.to, rnd(d.n + 1)]) };
+            if (h.phase === 'play') a = { type: 'play', card: legal(t, seat)[rnd(legal(t, seat).length)] };
+          }
+          if (h.phase === 'pull') picks++;
+          if (h.phase === 'settle') {
+            assert.ok(due[seat] < 0 && h.result.diff[seat] < 0);
+            for (const [to, k] of a.cards) {
+              due[seat] += k;
+              due[to] -= k;
+            }
+          }
+          t = apply(t, { seat }, a);
+          if (t.hand.phase !== 'trump') {
+            const now = [...t.hand.hands.flat(), ...(t.hand.piles || []).flat(2).filter(Boolean), ...t.hand.trick.plays.map((p) => p.card), ...t.hand.past.flatMap((k) => k.p.map(([, c]) => c)), ...(t.hand.phase === 'give' ? [t.hand.pull.card] : [])];
+            assert.equal(new Set(now).size, 30); // no card is ever lost or doubled
+          }
+        }
+        const open = t.hand.owed.reduce((a, p) => a + p.n, 0); // promised after the last hand, so not picked yet
+        assert.equal(picks, expected - open);
+      });

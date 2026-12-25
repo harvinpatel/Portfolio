@@ -5,7 +5,7 @@
 //   emailed by itself. A key stands for one person's inbox and can do nothing
 //   but send mail there. It stays on the device it was typed into.
 
-import { GAMES, decksFor } from './engine.js';
+import { GAMES, debts, decksOf, quota } from './engine.js';
 import { store } from './net.js';
 
 const SERVICE = 'https://api.web3forms.com/submit';
@@ -36,7 +36,7 @@ export function keep(t) {
     sent: old ? old.sent : 0,
     over,
     game: t.game,
-    decks: decksFor(t.seats.length, t.opts),
+    decks: decksOf(t),
     names: t.seats.map((s) => s.name),
     people: t.seats.filter((s) => !s.bot).length,
     scores: m.scores,
@@ -44,6 +44,7 @@ export function keep(t) {
     kots: m.kots,
     slips: m.slips,
     log: m.log,
+    due: m.due, // 2-3-5 and 7-8: haath still owed
   };
   if (old) list[i] = g;
   else list.unshift(g);
@@ -61,7 +62,10 @@ const mark = (id, patch) => {
 export const when = (g) => new Date(g.at).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 const teamNames = (g, x) => names(g.names.filter((_, i) => i % 2 === x));
 
-// Best first: [name, points] for Kali Teeri, [team, hands won, kots] for Mindi Kot.
+const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+// Best first: [name, points] for Kali Teeri, [team, hands won, kots] for Mindi Kot, and
+// [name, tricks over or under target] for 2-3-5 and 7-8.
 export function standings(g) {
   if (g.game === 'mk') return [0, 1].map((x) => [teamNames(g, x), g.wins[x], g.kots[x]]).sort((a, b) => b[1] - a[1] || b[2] - a[2]);
   return g.names.map((n, i) => [n, g.scores[i]]).sort((a, b) => b[1] - a[1]);
@@ -70,14 +74,19 @@ export function headline(g) {
   const s = standings(g);
   const top = s.filter((x) => x[1] === s[0][1]).map((x) => x[0]);
   if (g.game === 'mk') return top.length > 1 ? `A tie, ${s[0][1]} each` : `${top[0]} won ${s[0][1]} to ${s[1][1]}`;
+  if (quota(g)) return s[0][1] ? `${names(top)} ${top.length > 1 ? 'tied, each' : 'won,'} ${s[0][1]} haath up` : 'All square';
   return `${names(top)} ${top.length > 1 ? 'tied' : 'won'} with ${s[0][1]}`;
 }
 export function handLine(g, x) {
+  if (quota(g)) {
+    const settled = x.cards.map(([by, from, n]) => ` ${g.names[by]} got to pick ${n === 1 ? 'a card' : `${n} cards`} from ${g.names[from]}.`).join('');
+    return `${g.names.map((n, i) => `${n} ${x.took[i]} of ${x.need[i]}`).join(', ')}.${settled}`;
+  }
   if (g.game === 'mk') {
     const { tens, tricks } = x;
     if (x.team === null) return 'A draw';
     const lost = 1 - x.team;
-    const how = !tens[lost] ? 'a kot, every ten' : tens[0] === tens[1] ? `${tens[0]} tens each, ${tricks[x.team]} tricks to ${tricks[lost]}` : `${tens[x.team]} tens to ${tens[lost]}`;
+    const how = !tens[lost] ? 'a kot, every ten' : tens[0] === tens[1] ? `${tens[0]} tens each, ${tricks[x.team]} haath to ${tricks[lost]}` : `${tens[x.team]} tens to ${tens[lost]}`;
     return `${teamNames(g, x.team)}: ${how}`;
   }
   const side = x.side.map((i) => g.names[i]);
@@ -91,18 +100,22 @@ export function slipLine(g) {
   const list = g.names.map((n, i) => [n, g.slips[i] / unit]).filter((x) => x[1]).sort((a, b) => b[1] - a[1]);
   return list.map(([n, x]) => `${n} ${x}`).join(', ');
 }
-const about = (g) => `${GAMES[g.game].name}, ${g.names.length} players, ${g.decks === 1 ? 'one deck' : 'two decks'}, ${g.log.length} ${g.log.length === 1 ? 'hand' : 'hands'}`;
+const about = (g) => `${GAMES[g.game].name}, ${g.names.length} players, ${quota(g) ? '' : g.decks === 1 ? 'one deck, ' : 'two decks, '}${count(g.log.length, 'hand')}`;
+export const debtLine = (g) => debts(g.due || []).map((d) => `${g.names[d.from]} owes ${g.names[d.to]} ${d.n} haath`).join(', ');
 
 function rows(g, hands = true) {
   const out = { Game: about(g), Played: when(g), Result: headline(g) };
   standings(g).forEach(([who, pts, kots], i) => {
-    out[`${i + 1} ${who}`] = g.game === 'mk' ? `${pts} ${pts === 1 ? 'hand' : 'hands'} won, ${kots} ${kots === 1 ? 'kot' : 'kots'}` : `${pts} points`;
+    out[`${i + 1} ${who}`] = quota(g)
+      ? pts ? `${Math.abs(pts)} haath ${pts > 0 ? 'over' : 'under'} target in all` : 'level'
+      : g.game === 'mk' ? `${count(pts, 'hand')} won, ${count(kots, 'kot')}` : `${pts} points`;
   });
+  if (debtLine(g)) out['Still owed'] = debtLine(g);
   if (hands)
     g.log.forEach((x, i) => {
       out[`Hand ${i + 1}`] = handLine(g, x);
     });
-  if (slipLine(g)) out[g.game === 'mk' ? 'Tens lost to mistakes' : 'Points lost to mistakes'] = slipLine(g);
+  if (slipLine(g)) out[`${quota(g) ? 'Haath' : g.game === 'mk' ? 'Tens' : 'Points'} lost to mistakes`] = slipLine(g);
   return out;
 }
 const subject = (g) => `Patta: ${headline(g)} (${GAMES[g.game].name}, ${new Date(g.at).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })})`;

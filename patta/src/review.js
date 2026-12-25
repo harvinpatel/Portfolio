@@ -13,11 +13,10 @@
 
 import { allowed, best, face, points, rank, suitOf, sum } from './cards.js';
 
-export function review(t) {
+export function review(t, x) {
   const h = t.hand;
   const n = t.seats.length;
   const kt = t.game === 'kt';
-  const x = { trump: h.trump, top3: kt && t.opts.top3 };
   const value = (c) => (kt ? points(c) : c[0] === 'T' ? 10 : 0);
   const plays = h.past.flatMap((k, i) => k.p.map(([seat, card, trump], j) => ({ seat, card, trump: !!trump, i, at: i * n + j })));
   const side = kt ? h.result.side : null;
